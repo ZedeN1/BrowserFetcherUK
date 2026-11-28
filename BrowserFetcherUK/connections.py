@@ -23,7 +23,7 @@ from xml.sax.saxutils import quoteattr
 
 from qgis.PyQt.QtCore import QSettings
 
-from . import static, store
+from . import ngdstyles, oskeys, static, store
 
 # kind -> (settings group, XML root tag and version, XML export file)
 KINDS = {
@@ -123,14 +123,44 @@ def parse_xml_file(path):
     return conns
 
 
-BUILTIN, BUILTIN_EVY, CUSTOM = "Built-in", "Built-in (EVY)", "Custom"
+BUILTIN, BUILTIN_EVY, BUILTIN_OS, CUSTOM = "Built-in", "Built-in (EVY)", "Built-in (OS key)", "Custom"
 
 
-def builtin_connections(evy):
-    """Built-in connections tagged with their source; the EVY ones only for EVY staff."""
+def os_connections(keys=None):
+    """OS Data Hub connections for the keys the user stored ({level: authcfg id}).
+    Open XYZ / vector tile ones fall back to the Premium key (their zoom range keeps them Open);
+    Open WMTS / WFS need an Open key."""
+    keys = oskeys.available() if keys is None else keys
+    out = []
+    for c in static.os_datahub(ngdstyles.url):
+        authcfg = keys.get(c["level"])
+        if not authcfg and c["level"] == oskeys.OPEN and c["kind"] in ("xyztiles", "vectortile"):
+            authcfg = keys.get(oskeys.PREMIUM)
+        if authcfg:
+            out.append({"kind": c["kind"], "name": c["name"], "attrs": dict(c["attrs"], authcfg=authcfg),
+                        "source": BUILTIN_OS})
+    return out
+
+
+def builtin_connections(evy, keys=None):
+    """Built-in connections tagged with their source; the EVY ones only for EVY staff, the
+    OS Data Hub ones only with the user's own key."""
     conns = _tagged(parse_xml_lines(static.PUBLIC), BUILTIN)
     if evy:
-        conns += _tagged(parse_xml_lines(static.EVY), BUILTIN_EVY)
+        conns += _tagged(evy_connections(), BUILTIN_EVY)
+    return conns + os_connections(keys)
+
+
+EVY_NGD = "VT OS EVY: OS NGD Tile API "
+
+
+def evy_connections():
+    """The EVY built-ins; the NGD API Tiles ones get the Open style sheets patched on this computer
+    (the proxy serves OpenData only and its own style URL is not a real style)."""
+    conns = parse_xml_lines(static.EVY)
+    for c in conns:
+        if c["kind"] == "vectortile" and c["name"].startswith(EVY_NGD):
+            c["attrs"]["styleUrl"] = ngdstyles.url(c["name"][len(EVY_NGD):], True)
     return conns
 
 
@@ -145,13 +175,17 @@ def load_custom():
     disabled = [list(k) for k in data.get("disabled", [])]
     if data.get("include_builtin") is False:  # v0.01 had one switch for all built-in ones
         disabled += [conn_key(c) for c in parse_xml_lines(static.PUBLIC)]
-    conns = [dict(c, enabled=c.get("enabled", True)) for c in data.get("connections", [])
+    if data.get("names", 1) < 2:
+        # Saved before v0.08 renamed the EVY built-ins ("VT OS: " -> "VT OS EVY: "); since then
+        # "OS:" names the OS Data Hub connections, so only files from before are mapped.
+        disabled = [[k[0], re.sub(r"^(\S+) OS: ", r"\1 OS EVY: ", k[1])] for k in disabled]
+    conns =[dict(c, enabled=c.get("enabled", True)) for c in data.get("connections", [])
              if c.get("kind") in KINDS]
     return {"disabled": disabled, "connections": conns}
 
 
 def save_custom(data):
-    store.write_json(CUSTOM_PATH, data, indent=1)
+    store.write_json(CUSTOM_PATH, dict(data, names=2), indent=1)
 
 
 def merge_custom(existing, new):
@@ -333,13 +367,17 @@ def apply_rows(rows, log=None):
     owned = load_owned()
     written = removed = 0
     skipped = []
+    # Every removal first: one row's old name can be another row's new one (v0.08: the EVY
+    # "XYZ OS: OS Maps API Road 3857" became "XYZ OS EVY: ..." and the name is reused for the
+    # OS Data Hub connection), and removing it after writing would lose the new connection.
+    replacing = {(c["kind"], c["name"]) for row in rows for c in row.get("old", [])}
     for row in rows:
-        replacing = {(c["kind"], c["name"]) for c in row.get("old", [])}
         for c in row.get("old", []):
             group = KINDS[c["kind"]][0]
             qs.remove(f"{group}/{c['name']}")
             owned.get(group, set()).discard(c["name"])
             removed += 1
+    for row in rows:
         for c in row.get("new", []):
             group = KINDS[c["kind"]][0]
             name = c["name"]

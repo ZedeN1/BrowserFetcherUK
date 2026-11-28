@@ -5,12 +5,23 @@ Areas" and "WFS UK EA: Flood Risk Areas" are one dataset), so a changed link
 is one "Updated" row instead of a removed and an added row of URLs.
 """
 import csv
+from urllib.parse import urlparse
 
 from .sources import MAP_TYPES, regions as default_regions
 
 CHANGE_ORDER = {"New": 0, "Updated": 1, "Renamed": 2, "Retired": 3, "Reinstated": 4, "Removed": 5}
 COLUMNS = ["Change", "Region", "Publisher", "Dataset", "Services", "Source"]
 RETIRED = "[RETIRED] "
+# v0.08 renamed the connections through the EVY proxy "VT OS: ..." -> "VT OS EVY: ..." (and "OS:"
+# now names the OS Data Hub ones on api.os.uk): an old "OS" one on the proxy pairs with the new
+# name as "Renamed".
+EVY_PROXY_HOST = "mapcache.niagara.ad.edenvaleyoung.com"
+
+
+def _publisher_key(publisher, conn):
+    if publisher == "OS" and urlparse(conn["attrs"].get("url", "")).netloc.lower() == EVY_PROXY_HOST:
+        return "OS EVY"
+    return publisher
 
 
 def split_name(name, regions):
@@ -40,7 +51,7 @@ def datasets(conns, regions):
     out = {}
     for c in conns:
         service, region, publisher, title, retired = split_name(c["name"], regions)
-        key = (region, publisher.strip(), _norm(title))
+        key = (region, _publisher_key(publisher.strip(), c), _norm(title))
         ds = out.setdefault(key, {"region": region, "publisher": publisher.strip(),
                                   "title": " ".join(title.split()), "retired": retired,
                                   "services": {}, "source": c.get("source", ""), "conns": []})
@@ -67,9 +78,15 @@ def _settings_changed(before, ds):
     """Services whose connection has the same URL but other settings (style sheet, zoom levels...):
     every non-empty value the new connection sets must match what is there now."""
     old = {(c["kind"], c["name"]): c["attrs"] for c in before["conns"]}
+    # Renamed: compare with the dataset's one old connection of that kind under its old name.
+    by_kind = {}
+    for c in before["conns"]:
+        by_kind.setdefault(c["kind"], []).append(c["attrs"])
     changed = []
     for c in ds["conns"]:
         now = old.get((c["kind"], c["name"]))
+        if now is None and len(by_kind.get(c["kind"], [])) == 1:
+            now = by_kind[c["kind"]][0]
         service = c["name"].partition(" ")[0]
         if now is None or now.get("url", "") != c["attrs"].get("url", ""):
             continue  # new or re-linked: reported as such

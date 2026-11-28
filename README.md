@@ -52,8 +52,28 @@ newer of the two copies is used. A newer local copy from a complete slow fetch c
 **Copy slow fetch to shared folder** (after a preview of what changes for everyone); a slow fetch
 interrupted off the network resumes in the local folder. Nothing is copied automatically.
 
-EVY staff mode also adds Ordnance Survey connections through the EVY Niagara proxy, which only work on
-the EVY VPN.
+EVY staff mode also adds Ordnance Survey connections and the LIDAR WCS (`WCS EVY: LIDAR MapCache`)
+through the EVY Niagara proxy, which only work on the EVY VPN.
+
+### Ordnance Survey (your own OS Data Hub keys)
+
+**Settings > OS Data Hub keys** takes your own keys from your
+[OS Data Hub projects](https://osdatahub.os.uk/data/apis/projects) and adds OS Maps API (XYZ and WMTS),
+OS NGD API Tiles, OS Vector Tile API, OS Features API and OS NGD API Features connections:
+
+- **Open** key: connections named `OS: ...`, kept to OpenData (zoom levels / style sheets).
+- **Premium** key: connections named `OS: Premium ...` with Premium data (another licence, Premium
+  transactions may be charged). With only a Premium key, the Open XYZ and vector tile connections use
+  it, still kept to OpenData zoom levels; the Open WMTS and Features API connections need an Open key.
+
+OS's own OS NGD API Tiles style sheets go blank when you zoom in, so the plugin downloads them, fixes
+their zoom ranges (the Open ones also stop asking for Premium tiles) and keeps the copies in your
+profile folder, refreshing them every 30 days.
+
+The keys are kept encrypted in the QGIS authentication database of your profile (QGIS asks for its
+master password the first time; tick the option to store it in the Windows Credential Manager or
+system keychain so it is not asked again). Connections and projects only hold a reference to it, so
+projects saved with these layers open for colleagues who have entered their own keys.
 
 ### Custom connections and catalogues
 

@@ -4,6 +4,9 @@ Kept as QGIS connection XML lines (as written by Settings > Options >
 Export connections) so new ones can be pasted in. EVY lines go through the
 Edenvale Young Niagara proxy (Ordnance Survey APIs with the company key) and
 only work on the EVY VPN; they are added only when "EVY staff" is ticked.
+The Niagara proxy (mapcache) serves OS OpenData only: XYZ to z16, vector tiles to z15 (403 above).
+Its NGD API Tiles style URL is not a real style, so the NGD connections get the Open style sheets
+patched on this computer (ngdstyles.py; styleUrl filled in by connections.builtin_connections).
 
 OS Vector Tile API connections use OS's "Open" style sheets (for the OpenData tiles the
 proxy serves, overzoom allowed; tiles go up to zoom 15). The Premium-only styles (3D, ESRI,
@@ -84,18 +87,99 @@ PUBLIC = """
 """
 
 EVY = """
-    <wms ignoreGetMapURI="0" ignoreAxisOrientation="0" username="" dpiMode="7" ignoreGetFeatureInfoURI="0" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/raster/v1/wmts" name="WMTS OS: OS Maps API" smoothPixmapTransform="0" invertAxisOrientation="0"/>
-    <xyztiles referer="" username="" http-header:referer="" zmax="20" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/raster/v1/zxy/Light_3857/{z}/{x}/{y}.png" zmin="7" authcfg="" name="XYZ OS: OS Maps API Light 3857" tilePixelRatio="0"/>
-    <xyztiles referer="" username="" http-header:referer="" zmax="20" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/raster/v1/zxy/Outdoor_3857/{z}/{x}/{y}.png" zmin="7" authcfg="" name="XYZ OS: OS Maps API Outdoor 3857" tilePixelRatio="0"/>
-    <xyztiles referer="" username="" http-header:referer="" zmax="20" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/raster/v1/zxy/Road_3857/{z}/{x}/{y}.png" zmin="7" authcfg="" name="XYZ OS: OS Maps API Road 3857" tilePixelRatio="0"/>
-    <vectortile referer="" username="" http-header:referer="" zmax="19" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/ngd/ota/v1/collections/ngd-base/tiles/3857/{z}/{y}/{x}" zmin="6" styleUrl="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/ngd/ota/v1/collections/ngd-base/styles/3857" authcfg="" serviceType="" name="VT OS: OS NGD Tile API Outdoor"/>
-    <vectortile referer="" username="" http-header:referer="" zmax="19" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/ngd/ota/v1/collections/ngd-base/tiles/3857/{z}/{y}/{x}" zmin="6" styleUrl="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/ngd/ota/v1/collections/ngd-base/styles/blackwhite-3857" authcfg="" serviceType="" name="VT OS: OS NGD Tile API Black and White"/>
-    <vectortile referer="" username="" http-header:referer="" zmax="19" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/ngd/ota/v1/collections/ngd-base/tiles/3857/{z}/{y}/{x}" zmin="6" styleUrl="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/ngd/ota/v1/collections/ngd-base/styles/light-3857" authcfg="" serviceType="" name="VT OS: OS NGD Tile API Light"/>
-    <vectortile referer="" username="" http-header:referer="" zmax="19" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/ngd/ota/v1/collections/ngd-base/tiles/3857/{z}/{y}/{x}" zmin="6" styleUrl="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/ngd/ota/v1/collections/ngd-base/styles/road-3857" authcfg="" serviceType="" name="VT OS: OS NGD Tile API Road"/>
-    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/v1/vts/tile/{z}/{y}/{x}.pbf?srs=3857" zmin="6" styleUrl="https://raw.githubusercontent.com/OrdnanceSurvey/OS-Vector-Tile-API-Stylesheets/master/OS_VTS_3857_Open_Black_and_White.json" authcfg="" serviceType="" name="VT OS: OS Vector Tile API Black and White"/>
-    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/v1/vts/tile/{z}/{y}/{x}.pbf?srs=3857" zmin="6" styleUrl="https://raw.githubusercontent.com/OrdnanceSurvey/OS-Vector-Tile-API-Stylesheets/master/OS_VTS_3857_Open_Dark.json" authcfg="" serviceType="" name="VT OS: OS Vector Tile API Dark"/>
-    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/v1/vts/tile/{z}/{y}/{x}.pbf?srs=3857" zmin="6" styleUrl="https://raw.githubusercontent.com/OrdnanceSurvey/OS-Vector-Tile-API-Stylesheets/master/OS_VTS_3857_Open_Greyscale.json" authcfg="" serviceType="" name="VT OS: OS Vector Tile API Greyscale"/>
-    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/v1/vts/tile/{z}/{y}/{x}.pbf?srs=3857" zmin="6" styleUrl="https://raw.githubusercontent.com/OrdnanceSurvey/OS-Vector-Tile-API-Stylesheets/master/OS_VTS_3857_Open_Light.json" authcfg="" serviceType="" name="VT OS: OS Vector Tile API Light"/>
-    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/v1/vts/tile/{z}/{y}/{x}.pbf?srs=3857" zmin="6" styleUrl="https://raw.githubusercontent.com/OrdnanceSurvey/OS-Vector-Tile-API-Stylesheets/master/OS_VTS_3857_Open_Outdoor.json" authcfg="" serviceType="" name="VT OS: OS Vector Tile API Outdoor"/>
-    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/v1/vts/tile/{z}/{y}/{x}.pbf?srs=3857" zmin="6" styleUrl="https://raw.githubusercontent.com/OrdnanceSurvey/OS-Vector-Tile-API-Stylesheets/master/OS_VTS_3857_Open_Road.json" authcfg="" serviceType="" name="VT OS: OS Vector Tile API Road"/>
+    <wms ignoreGetMapURI="0" ignoreAxisOrientation="0" username="" dpiMode="7" ignoreGetFeatureInfoURI="0" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/raster/v1/wmts" name="WMTS OS EVY: OS Maps API" smoothPixmapTransform="0" invertAxisOrientation="0"/>
+    <xyztiles referer="" username="" http-header:referer="" zmax="16" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/raster/v1/zxy/Light_3857/{z}/{x}/{y}.png" zmin="7" authcfg="" name="XYZ OS EVY: OS Maps API Light 3857" tilePixelRatio="0"/>
+    <xyztiles referer="" username="" http-header:referer="" zmax="16" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/raster/v1/zxy/Outdoor_3857/{z}/{x}/{y}.png" zmin="7" authcfg="" name="XYZ OS EVY: OS Maps API Outdoor 3857" tilePixelRatio="0"/>
+    <xyztiles referer="" username="" http-header:referer="" zmax="16" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/raster/v1/zxy/Road_3857/{z}/{x}/{y}.png" zmin="7" authcfg="" name="XYZ OS EVY: OS Maps API Road 3857" tilePixelRatio="0"/>
+    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/ngd/ota/v1/collections/ngd-base/tiles/3857/{z}/{y}/{x}" zmin="6" styleUrl="" authcfg="" serviceType="" name="VT OS EVY: OS NGD Tile API Outdoor"/>
+    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/ngd/ota/v1/collections/ngd-base/tiles/3857/{z}/{y}/{x}" zmin="6" styleUrl="" authcfg="" serviceType="" name="VT OS EVY: OS NGD Tile API Black and White"/>
+    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/ngd/ota/v1/collections/ngd-base/tiles/3857/{z}/{y}/{x}" zmin="6" styleUrl="" authcfg="" serviceType="" name="VT OS EVY: OS NGD Tile API Light"/>
+    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/ngd/ota/v1/collections/ngd-base/tiles/3857/{z}/{y}/{x}" zmin="6" styleUrl="" authcfg="" serviceType="" name="VT OS EVY: OS NGD Tile API Road"/>
+    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/v1/vts/tile/{z}/{y}/{x}.pbf?srs=3857" zmin="6" styleUrl="https://raw.githubusercontent.com/OrdnanceSurvey/OS-Vector-Tile-API-Stylesheets/master/OS_VTS_3857_Open_Black_and_White.json" authcfg="" serviceType="" name="VT OS EVY: OS Vector Tile API Black and White"/>
+    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/v1/vts/tile/{z}/{y}/{x}.pbf?srs=3857" zmin="6" styleUrl="https://raw.githubusercontent.com/OrdnanceSurvey/OS-Vector-Tile-API-Stylesheets/master/OS_VTS_3857_Open_Dark.json" authcfg="" serviceType="" name="VT OS EVY: OS Vector Tile API Dark"/>
+    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/v1/vts/tile/{z}/{y}/{x}.pbf?srs=3857" zmin="6" styleUrl="https://raw.githubusercontent.com/OrdnanceSurvey/OS-Vector-Tile-API-Stylesheets/master/OS_VTS_3857_Open_Greyscale.json" authcfg="" serviceType="" name="VT OS EVY: OS Vector Tile API Greyscale"/>
+    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/v1/vts/tile/{z}/{y}/{x}.pbf?srs=3857" zmin="6" styleUrl="https://raw.githubusercontent.com/OrdnanceSurvey/OS-Vector-Tile-API-Stylesheets/master/OS_VTS_3857_Open_Light.json" authcfg="" serviceType="" name="VT OS EVY: OS Vector Tile API Light"/>
+    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/v1/vts/tile/{z}/{y}/{x}.pbf?srs=3857" zmin="6" styleUrl="https://raw.githubusercontent.com/OrdnanceSurvey/OS-Vector-Tile-API-Stylesheets/master/OS_VTS_3857_Open_Outdoor.json" authcfg="" serviceType="" name="VT OS EVY: OS Vector Tile API Outdoor"/>
+    <vectortile referer="" username="" http-header:referer="" zmax="15" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/maps/vector/v1/vts/tile/{z}/{y}/{x}.pbf?srs=3857" zmin="6" styleUrl="https://raw.githubusercontent.com/OrdnanceSurvey/OS-Vector-Tile-API-Stylesheets/master/OS_VTS_3857_Open_Road.json" authcfg="" serviceType="" name="VT OS EVY: OS Vector Tile API Road"/>
+    <wcs ignoreGetMapURI="0" ignoreAxisOrientation="0" invertAxisOrientation="0" smoothPixmapTransform="0" dpiMode="7" username="" password="" url="https://mapcache.niagara.ad.edenvaleyoung.com/lidar/wcs" name="WCS EVY: LIDAR MapCache"/>
 """
+
+
+# ------------------------------------------------- OS Data Hub, the user's own keys
+# Added when the user has stored an OS Data Hub key (oskeys.py); every one gets the key's authcfg.
+# Open and Premium versions share the URL: zmin / zmax (and, for OS Vector Tile API, the Open or
+# Premium style sheet) keep the Open ones to OpenData (different licence), and their names
+# differ ("Premium " before the title) so users can tell which one a layer comes from.
+# Zoom ranges are OS's (checked 2026-11-28 with Open and Premium keys: 403 above the Open range).
+# WMTS and WFS cannot be limited, so their Open versions need an Open key.
+OS_API = "https://api.os.uk"
+OS_STYLES = "https://raw.githubusercontent.com/OrdnanceSurvey/OS-Vector-Tile-API-Stylesheets/master/"
+_XYZ = {"tilePixelRatio": "0"}
+_WMS = {"ignoreGetMapURI": "0", "ignoreAxisOrientation": "0", "dpiMode": "7",
+        "ignoreGetFeatureInfoURI": "0", "smoothPixmapTransform": "0", "invertAxisOrientation": "0"}
+# OS Features API and NGD API Features return at most 100 features per request.
+_WFS = {"invertAxisOrientation": "0", "ignoreAxisOrientation": "0", "pagesize": "100",
+        "pagingenabled": "enabled"}
+# OS's own style sheets on GitHub: the API's default styles do not all render in QGIS.
+_VTS_STYLES = ["Outdoor", "Road", "Light", "Greyscale", "Dark", "Black and White"]
+_VTS_PREMIUM_ONLY = ["3D", "ESRI", "Black and White ESRI", "No Labels"]
+# NGD API Tiles: OS's API style sheets go blank when zoomed in, so the connections use copies
+# patched on the user's computer (ngdstyles.py); ngd_style(style, open_data) gives their URL.
+_NGD_STYLES = ["Outdoor", "Road", "Light", "Black and White"]
+# CRS -> (Open, Premium) zoom ranges.
+# EPSG:27700 is left out: QGIS XYZ and vector tile connections only know the Web Mercator tile
+# grid, so the 27700 tiles draw nothing (tested 2026-11-28). 27700 works through WMTS (OS Maps API).
+_MAPS_ZOOM = {"3857": ((7, 16), (7, 20)),
+              # "27700": ((0, 9), (0, 13)),
+              }
+# Leisure is 27700 only, so it is WMTS only too:
+# _LEISURE_ZOOM = ((0, 5), (0, 9))  # Open to z5 (OS docs say z4; z5 answered an Open key)
+_VECTOR_ZOOM = {"3857": ((6, 15), (6, 19)),
+                # "27700": ((0, 11), (0, 15)),
+                }
+
+
+def _os(level, kind, service, title, attrs):
+    prefix = "Premium " if level == "premium" else ""
+    return {"level": level, "kind": kind, "name": f"{service} OS: {prefix}{title}", "attrs": attrs}
+
+
+def os_datahub(ngd_style):
+    """[{level ("open" / "premium"), kind, name, attrs}] of the OS Data Hub connections.
+    "open" ones may use a Premium key when no Open key is stored, except WMTS / WFS.
+    ngd_style(style, open_data): style sheet URL of an NGD API Tiles connection."""
+    out = []
+    for level in ("open", "premium"):
+        i = 0 if level == "open" else 1
+        for style in ("Road", "Outdoor", "Light"):
+            for crs, zooms in _MAPS_ZOOM.items():
+                zmin, zmax = zooms[i]
+                out.append(_os(level, "xyztiles", "XYZ", f"OS Maps API {style} {crs}", dict(
+                    _XYZ, url=f"{OS_API}/maps/raster/v1/zxy/{style}_{crs}/{{z}}/{{x}}/{{y}}.png",
+                    zmin=str(zmin), zmax=str(zmax))))
+        # Not drawn by QGIS (27700), see _MAPS_ZOOM:
+        # zmin, zmax = _LEISURE_ZOOM[i]
+        # out.append(_os(level, "xyztiles", "XYZ", "OS Maps API Leisure 27700", dict(
+        #     _XYZ, url=f"{OS_API}/maps/raster/v1/zxy/Leisure_27700/{{z}}/{{x}}/{{y}}.png",
+        #     zmin=str(zmin), zmax=str(zmax))))
+        out.append(_os(level, "wms", "WMTS", "OS Maps API", dict(_WMS, url=f"{OS_API}/maps/raster/v1/wmts")))
+        for crs, zooms in _VECTOR_ZOOM.items():
+            zmin, zmax = zooms[i]
+            styles = _VTS_STYLES + (_VTS_PREMIUM_ONLY if level == "premium" else [])
+            for style in styles:
+                sheet = ("Open_" if level == "open" else "") + style.replace(" ", "_")
+                out.append(_os(level, "vectortile", "VT", f"OS Vector Tile API {style} {crs}", {
+                    "url": f"{OS_API}/maps/vector/v1/vts/tile/{{z}}/{{y}}/{{x}}.pbf?srs={crs}",
+                    "styleUrl": f"{OS_STYLES}OS_VTS_{crs}_{sheet}.json",
+                    "zmin": str(zmin), "zmax": str(zmax)}))
+            for style in _NGD_STYLES:
+                base = f"{OS_API}/maps/vector/ngd/ota/v1/collections/ngd-base"
+                out.append(_os(level, "vectortile", "VT", f"OS NGD Tile API {style} {crs}", {
+                    "url": f"{base}/tiles/{crs}/{{z}}/{{y}}/{{x}}", "styleUrl": ngd_style(style, level == "open"),
+                    "zmin": str(zmin), "zmax": str(zmax)}))
+        out.append(_os(level, "wfs", "WFS", "OS Features API", dict(
+            _WFS, url=f"{OS_API}/features/v1/wfs", version="auto")))
+    # NGD API Features: Premium key only (not part of the Open plan's APIs).
+    out.append(_os("premium", "wfs", "WFS", "OS NGD API Features", dict(
+        _WFS, url=f"{OS_API}/features/ngd/ofa/v1", version="OGC_API_FEATURES")))
+    return out

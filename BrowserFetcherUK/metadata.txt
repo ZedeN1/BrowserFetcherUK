@@ -12,11 +12,12 @@ about=Searches the public data catalogues of England (data.gov.uk, or the comple
     - Fetching only saves a copy of the list; Apply to QGIS Browser writes it to the Browser after you have seen what changes. Only the connections the plugin added are replaced; yours are never touched.
     - A shared folder (e.g. on a network drive) lets one person fetch and everyone else apply in seconds. An update lock stops two people fetching at once.
     - Shows what changed (new, removed, updated and retired datasets, with their source) and keeps a history.
+    - With your own OS Data Hub API keys (Open and / or Premium), adds Ordnance Survey connections (OS Maps API, NGD API Tiles, Vector Tile API, Features API, NGD API Features), Premium ones clearly named. Keys are kept encrypted in the QGIS authentication database.
     - Choose which built-in and custom connections to add (import QGIS connection XML files or pick them from the Browser) and edit the list of catalogues searched; both can be exported and shared.
 tracker=https://github.com/ZedeN1/BrowserFetcherUK/issues
 repository=https://github.com/ZedeN1/BrowserFetcherUK
 homepage=https://github.com/ZedeN1/BrowserFetcherUK
 category=Web
 icon=icon.png
-tags=wms,wfs,wcs,wmts,xyz,vector tiles,browser,connections,defra,environment agency,scotland,wales,bgs,ceh,uk
+tags=wms,wfs,wcs,wmts,xyz,vector tiles,browser,connections,defra,environment agency,scotland,wales,bgs,ceh,ordnance survey,os data hub,uk
 experimental=True

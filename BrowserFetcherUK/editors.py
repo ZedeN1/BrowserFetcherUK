@@ -1,4 +1,4 @@
-"""Settings windows: the user's custom connections and the catalogue sources list."""
+"""Settings windows: custom connections, catalogue sources and OS Data Hub keys."""
 import copy
 import json
 
@@ -6,9 +6,9 @@ from qgis.PyQt.QtCore import Qt, QSettings
 from qgis.PyQt.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                                  QTreeWidget, QTreeWidgetItem, QTableWidget, QTableWidgetItem,
                                  QComboBox, QHeaderView, QAbstractItemView, QDialogButtonBox,
-                                 QMessageBox, QFileDialog)
+                                 QMessageBox, QFileDialog, QLineEdit, QGridLayout, QApplication)
 
-from . import connections, sources
+from . import connections, oskeys, sources
 
 TITLE = "Browser Fetcher UK"
 
@@ -51,8 +51,10 @@ class CustomConnectionsDialog(QDialog):
         layout = QVBoxLayout(self)
         note = QLabel("Connections added to the Browser on every update besides the catalogue datasets. "
                       "Untick any you do not want. <b>Built-in</b> ones come with the plugin"
-                      + (" (<b>Built-in (EVY)</b>: Ordnance Survey through the Niagara proxy, EVY VPN only)"
+                      + (" (<b>Built-in (EVY)</b>: Ordnance Survey and LIDAR through the Niagara proxy, EVY VPN only)"
                          if evy else "") +
+                      ("; <b>Built-in (OS key)</b>: OS Data Hub with your own key (Settings > OS Data Hub keys)"
+                       if connections.os_connections() else "") +
                       "; <b>Custom</b> ones are yours: import the XML files QGIS writes when you save "
                       "connections from the Browser or Data Source Manager, or pick connections already "
                       "in your Browser.")
@@ -416,3 +418,101 @@ class SourcesDialog(QDialog):
             QMessageBox.warning(self, TITLE, str(e))
             return
         super().accept()
+
+
+# ------------------------------------------------------------------ OS Data Hub keys
+class OsKeysDialog(QDialog):
+    """The user's own OS Data Hub API keys, kept in the QGIS authentication database."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("OS Data Hub API keys")
+        self.setMinimumWidth(640)
+        self.changed = False
+        layout = QVBoxLayout(self)
+        for text in (
+                "Your own Ordnance Survey keys add the OS Data Hub connections (OS Maps API, NGD API "
+                "Tiles, Vector Tile API, Features API, NGD API Features) to the Browser. Get keys from "
+                f"your <a href='{oskeys.PROJECTS_URL}'>OS Data Hub projects</a>.",
+                "<b>Open</b> key (OS OpenData plan): the connections named <i>OS: ...</i>, limited to "
+                "OpenData. <b>Premium</b> key: the connections named <i>OS: Premium ...</i>, with Premium "
+                "data (another licence; Premium transactions may be charged). With only a Premium key, "
+                "the Open XYZ and vector tile connections use it, kept to the OpenData zoom levels.",
+                "Keys are kept encrypted in the QGIS authentication database of your profile (QGIS may "
+                "ask for its master password) and are not written into connections or projects."):
+            note = QLabel(text)
+            note.setWordWrap(True)
+            note.setOpenExternalLinks(True)
+            layout.addWidget(note)
+        grid = QGridLayout()
+        self.edits, self.state = {}, {}
+        for row, level in enumerate(oskeys.LEVELS):
+            grid.addWidget(QLabel(f"{oskeys.LABELS[level]} key"), row, 0)
+            edit = QLineEdit()
+            edit.setEchoMode(QLineEdit.EchoMode.Password)
+            edit.setClearButtonEnabled(True)
+            grid.addWidget(edit, row, 1)
+            state = QLabel()
+            grid.addWidget(state, row, 2)
+            remove = QPushButton("Remove")
+            remove.setToolTip(f"Delete the stored {oskeys.LABELS[level]} key")
+            remove.clicked.connect(lambda _=False, lv=level: self.remove(lv))
+            grid.addWidget(remove, row, 3)
+            self.edits[level], self.state[level] = edit, (state, remove)
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Close)
+        buttons.accepted.connect(self.save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._show_state()
+        self.adjustSize()
+
+    def _show_state(self):
+        stored = oskeys.available()
+        for level, edit in self.edits.items():
+            label, remove = self.state[level]
+            label.setText("stored" if level in stored else "not set")
+            remove.setEnabled(level in stored)
+            edit.setPlaceholderText("stored: type a new key to replace it" if level in stored
+                                    else "paste the project's API key")
+
+    def remove(self, level):
+        if QMessageBox.question(self, TITLE, f"Delete the stored {oskeys.LABELS[level]} key? Its "
+                                "connections are removed from the Browser at the next Apply.")                 != QMessageBox.StandardButton.Yes:
+            return
+        if oskeys.remove_key(level):
+            self.changed = True
+        self._show_state()
+
+    def save(self):
+        entered = {lv: e.text().strip() for lv, e in self.edits.items() if e.text().strip()}
+        if not entered:
+            self.accept()
+            return
+        for level, key in entered.items():
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                found, reason = oskeys.check_key(key)
+            finally:
+                QApplication.restoreOverrideCursor()
+            name = oskeys.LABELS[level]
+            if found is None:
+                QMessageBox.warning(self, TITLE, f"{name} key not saved: {reason}.")
+                return
+            if level == oskeys.PREMIUM and found == oskeys.OPEN:
+                QMessageBox.warning(self, TITLE, "This key has no Premium access (OS Maps API answers "
+                                    "only OpenData zoom levels). Save it as the Open key instead.")
+                return
+            if level == oskeys.OPEN and found == oskeys.PREMIUM and QMessageBox.question(
+                    self, TITLE, "This key has Premium access. Through the Open WMTS and Features API "
+                    "connections it would also give Premium data. Save it as the Open key anyway?")                     != QMessageBox.StandardButton.Yes:
+                return
+            if not oskeys.store_key(level, key):
+                QMessageBox.warning(self, TITLE, f"{name} key not saved: the QGIS authentication "
+                                    "database did not accept it (wrong master password?).")
+                return
+            self.edits[level].clear()
+            self.changed = True
+        self._show_state()
+        self.accept()

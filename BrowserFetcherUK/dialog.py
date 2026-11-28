@@ -12,14 +12,14 @@ from qgis.PyQt.QtWidgets import (QApplication, QDialog, QVBoxLayout, QHBoxLayout
 from qgis.core import QgsApplication
 from qgis.gui import QgsCollapsibleGroupBox, QgsFileWidget
 
-from . import changes, connections, sources, store
-from .editors import CustomConnectionsDialog, SourcesDialog
+from . import changes, connections, ngdstyles, oskeys, sources, store
+from .editors import CustomConnectionsDialog, OsKeysDialog, SourcesDialog
 from .fetch import FetchTask, StatusTask
 
 TITLE = "Browser Fetcher UK"
 EVY_TOOLTIP = ("For Edenvale Young staff: share one copy of the connection list through the\n"
-               "shared folder on the O: drive, and add the Ordnance Survey connections that go\n"
-               "through the Niagara proxy (these only work on the EVY VPN).\n"
+               "shared folder on the O: drive, and add the Ordnance Survey and LIDAR connections\n"
+               "that go through the Niagara proxy (these only work on the EVY VPN).\n"
                "Not EVY staff? Untick it; the choice is remembered.")
 CHANGE_COLOURS = {"New": "#2e7d32", "Removed": "#c62828", "Updated": "#b36b00",
                   "Retired": "#b36b00", "Reinstated": "#2e7d32"}
@@ -280,6 +280,8 @@ class BrowserFetcherDialog(QDialog):
                  "Built-in and your own connections added on every update: tick which to use, import, export"),
                 ("Catalogue sources...", self.edit_sources,
                  "Which catalogues are searched: URLs, naming, import / export"),
+                ("OS Data Hub keys...", self.edit_os_keys,
+                 "Your own Ordnance Survey API keys (Open and Premium): adds the OS Data Hub connections"),
                 ("Reset folders", self._reset_folders, "Back to the default folders"),
                 ("Restore backup...", self.restore_backup,
                  "Put the Browser connections back as they were before an Apply or removal"),
@@ -727,8 +729,24 @@ class BrowserFetcherDialog(QDialog):
             self.log(f"Saved {path}")
 
     # --------------------------------------------------------------------- apply
+    def _ngd_styles(self):
+        """With an OS Data Hub key or the EVY connections: fetch and patch OS's NGD style sheets
+        when missing or old."""
+        if not (oskeys.available() or self.evy_cb.isChecked()):
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            error = ngdstyles.ensure()
+        finally:
+            QApplication.restoreOverrideCursor()
+        if error:
+            self.log(f"<span style='color:{WARN}'>OS NGD Tile API: {error}. "
+                     + ("Older copies are kept." if not ngdstyles.missing() else
+                        "Those connections show without OS styling until the next Apply.") + "</span>")
+
     def apply(self):
-        """Write the latest copy to the QGIS Browser. No network: the copy is already on disk."""
+        """Write the latest copy to the QGIS Browser. The copy is already on disk; the network is
+        only used for the OS NGD style sheets (missing or more than 30 days old)."""
         st = self.status
         if not st or not st.snapshot:
             return
@@ -737,6 +755,7 @@ class BrowserFetcherDialog(QDialog):
             return
         evy = self.evy_cb.isChecked()
         snapshot = st.snapshot
+        self._ngd_styles()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             folder = connections.backup(f"before applying {changes.summary(rows)}")
@@ -860,6 +879,16 @@ class BrowserFetcherDialog(QDialog):
     def edit_custom(self):
         if CustomConnectionsDialog(self.evy_cb.isChecked(), self).exec():
             self.log("Custom connections saved: <b>Apply to QGIS Browser</b> to use them.")
+            self._fill_view_combo(select=PENDING)
+
+    def edit_os_keys(self):
+        dlg = OsKeysDialog(self)
+        dlg.exec()
+        if dlg.changed:
+            self._ngd_styles()
+            n = len(connections.os_connections())
+            self.log(f"OS Data Hub keys saved ({n} OS Data Hub connections): <b>Apply to QGIS Browser</b> "
+                     "to add or remove them.")
             self._fill_view_combo(select=PENDING)
 
     def edit_sources(self):
