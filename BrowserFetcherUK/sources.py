@@ -3,16 +3,21 @@
 Types:
   ckan        CKAN package_search (data.gov.uk), filtered to organisations. Fast.
   defra       DEFRA Data Services Platform catalogue API. Complete for DEFRA
-              bodies (incl. MMO) but very slow: 75-100 s per page of 200.
+              bodies (incl. MMO) but slow: about 20-35 s per request whatever
+              its size, so it is fetched in pages of 1,000 (about 3-4 min).
   geonetwork  GeoNetwork Elasticsearch search API (Spatial Data Scotland, NRW).
 
 Each source fetches one page of raw records at a time and turns them into
 small records {"id", "name": "UK EA: Flood Risk Areas", "services": {"WMS": url}}.
 Only records with at least one map service are kept.
 
-"use" says which fetch runs a source: "quick" (Fast fetch), "full"
-(Slow fetch) or "both". Sources with the same "slot" replace each other: the
-England slot comes from CKAN in a fast fetch and from DEFRA in a slow one.
+Every enabled source is fetched on its own and kept in its own cache file
+(store.read_cache). "optional" marks a catalogue few people need (DEFRA: it only
+adds Marine Management Organisation and a few Natural England / RPA datasets):
+Fetch updates and the fetch on opening leave it alone; its own Fetch button
+fetches it, and once fetched its datasets are used like any other's. The connection list is all sources merged in list order: a
+dataset an earlier source already has (same name or any same link) is left
+out, so England has data.gov.uk plus what only the DEFRA catalogue lists.
 """
 import copy
 import json
@@ -22,9 +27,12 @@ from urllib.parse import urlencode, urlparse, parse_qs
 
 from .network import request
 
-PAGE_SIZE = 200         # DEFRA and GeoNetwork page size, as tuned in filter_v07.py
+PAGE_SIZE = 200         # GeoNetwork page size, as tuned in filter_v07.py
 CKAN_PAGE_SIZE = 1000   # CKAN maximum
-TIMEOUT = 300           # seconds per page; DEFRA pages take 75-100 s
+# DEFRA: the time is per request (2 or 1,000 records both ~20 s; 2,000 ~33 s, 3,500 ~43 s on
+# 2026-11-29) and its front end cuts requests off at 60 s (7,000 failed): 1,000 leaves headroom.
+DEFRA_PAGE_SIZE = 1000
+TIMEOUT = 300           # seconds per page
 MAX_RETRIES = 10
 BASE_SLEEP = 1          # pause between pages, and first retry wait
 SLEEP_INCREMENT = 30    # each further retry waits this much longer
@@ -32,7 +40,6 @@ SLEEP_INCREMENT = 30    # each further retry waits this much longer
 # Connection types that become browser connections, in the order they are written.
 MAP_TYPES = ["WMS", "WMTS", "WFS", "OGC", "WCS", "XYZ", "VT"]
 TYPES = ["ckan", "defra", "geonetwork"]
-USES = ["quick", "full", "both"]
 
 DEFRA_ORGS = ["department-for-environment-food-and-rural-affairs", "environment-agency",
               "forestry-commission", "marine-management-organisation", "natural-england",
@@ -40,18 +47,18 @@ DEFRA_ORGS = ["department-for-environment-food-and-rural-affairs", "environment-
 
 DEFAULTS = [
     {"key": "england_ckan", "enabled": True, "label": "England (data.gov.uk)", "type": "ckan",
-     "use": "quick", "slot": "england", "prefix": "UK", "region": "England",
+     "optional": False, "prefix": "UK", "region": "England",
      "url": "https://ckan.publishing.service.gov.uk/api/action/package_search",
      "organisations": DEFRA_ORGS},
     {"key": "defra", "enabled": True, "label": "England (DEFRA catalogue)", "type": "defra",
-     "use": "full", "slot": "england", "prefix": "UK", "region": "England",
+     "optional": True, "prefix": "UK", "region": "England",
      "url": "https://environment.data.gov.uk/backend/catalog/api/catalog/data-sets"},
     {"key": "sepa", "enabled": True, "label": "Scotland (Spatial Data Scotland)", "type": "geonetwork",
-     "use": "both", "slot": "scotland", "prefix": "Scot", "region": "Scotland",
+     "optional": False, "prefix": "Scot", "region": "Scotland",
      "url": "https://spatialdata.gov.scot/geonetwork/srv/api/search/records/_search",
      "default_org": "Scottish Environment Protection Agency"},
     {"key": "nrw", "enabled": True, "label": "Wales (NRW)", "type": "geonetwork",
-     "use": "both", "slot": "wales", "prefix": "Wales", "region": "Wales",
+     "optional": False, "prefix": "Wales", "region": "Wales",
      "url": "https://metadata.naturalresources.wales/geonetwork/srv/api/search/records/_search",
      "default_org": "Natural Resources Wales", "infer_wfs": True},
 ]
@@ -146,7 +153,7 @@ class Source:
         self.LABEL = config.get("label") or self.KEY
         self.url = config["url"]
         self.prefix = config.get("prefix", "")
-        self.slot = config.get("slot") or self.KEY
+        self.optional = bool(config.get("optional"))
 
     def fetch_page(self, offset, feedback):
         """Return (total record count or None, raw records) for one page."""
@@ -190,6 +197,8 @@ class CkanSource(Source):
 
 
 class DefraSource(Source):
+    page_size = DEFRA_PAGE_SIZE
+
     def fetch_page(self, offset, feedback):
         params = {"exchange": "defra", "showRetired": "false", "showArchived": "false",
                   "searchType": "all", "limit": self.page_size, "sort": "title",
@@ -267,16 +276,21 @@ def validate(configs):
         keys.add(c["key"])
         if c.get("type") not in CLASSES:
             raise ValueError(f"source {c['key']}: type must be one of {', '.join(TYPES)}")
-        if c.get("use", "both") not in USES:
-            raise ValueError(f"source {c['key']}: use must be one of {', '.join(USES)}")
         if not str(c.get("url", "")).startswith(("http://", "https://")):
             raise ValueError(f"source {c['key']}: url must start with http:// or https://")
-        c.setdefault("use", "both")
+        # Before v0.09 a source was "used by" the fast or slow fetch, and sources sharing a
+        # "slot" replaced each other; now every source is fetched and merged.
+        # (and in unreleased 0.09 builds "slow"): such a source is now optional.
+        if "optional" not in c:
+            c["optional"] = bool(c.get("slow")) or c.get("use") == "full"
+        c["optional"] = bool(c["optional"])
+        c.pop("slow", None)
+        c.pop("use", None)
+        c.pop("slot", None)
         c.setdefault("enabled", True)
         c.setdefault("label", c["key"])
         c.setdefault("prefix", "")
         c.setdefault("region", "Other")
-        c.setdefault("slot", c["key"])
         if isinstance(c.get("organisations"), str):
             c["organisations"] = [o.strip() for o in c["organisations"].split(",") if o.strip()]
         out.append(c)
@@ -306,11 +320,9 @@ def reset_config():
         pass
 
 
-def for_fetch(full, configs=None):
-    """Source objects for a quick (full=False) or full fetch."""
-    wanted = ("full", "both") if full else ("quick", "both")
-    return [CLASSES[c["type"]](c) for c in (configs or load_config())
-            if c.get("enabled", True) and c.get("use", "both") in wanted]
+def enabled(configs=None):
+    """Source objects of the switched-on sources, in list order (the merge order)."""
+    return [CLASSES[c["type"]](c) for c in (configs or load_config()) if c.get("enabled", True)]
 
 
 def regions(configs=None):

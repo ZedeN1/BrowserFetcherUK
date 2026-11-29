@@ -285,8 +285,8 @@ def read_browser_connections():
 
 
 # ------------------------------------------------------------------- sources
-COLUMNS = ["On", "Name", "Type", "Used by", "URL", "Name prefix", "Region", "Organisations (CKAN)"]
-USE_LABELS = {"quick": "Fast fetch", "full": "Slow fetch", "both": "Both"}
+COLUMNS = ["On", "Name", "Type", "Optional", "URL", "Name prefix", "Region", "Organisations (CKAN)"]
+COL_OPTIONAL = 3
 
 
 class SourcesDialog(QDialog):
@@ -294,13 +294,14 @@ class SourcesDialog(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Catalogue sources")
+        self.setWindowTitle("Catalogues")
         self.resize(1100, 460)
         layout = QVBoxLayout(self)
         note = QLabel(
-            "Catalogues searched for map services. <b>Used by</b>: which fetch runs the source; sources "
-            "with the same region replace each other (England comes from data.gov.uk in a fast fetch "
-            "and from the complete but very slow DEFRA catalogue in a slow fetch). <b>Name prefix</b> "
+            "Catalogues searched for map services, each fetched on its own. Their datasets are merged "
+            "in this order: a dataset an earlier catalogue already has (same name or link) is left out, "
+            "so England is data.gov.uk plus what only the DEFRA catalogue lists. <b>Optional</b>: "
+            "<b>Fetch updates</b> leaves it alone, only its own Fetch button fetches it. <b>Name prefix</b> "
             "starts every connection name (\"WMS <i>UK</i> EA: ...\"). Types: <i>ckan</i> (e.g. "
             "data.gov.uk package_search), <i>defra</i> (DEFRA catalogue API), <i>geonetwork</i> "
             "(GeoNetwork 4 records/_search).")
@@ -340,7 +341,7 @@ class SourcesDialog(QDialog):
         on = QTableWidgetItem()
         on.setFlags((on.flags() | Qt.ItemFlag.ItemIsUserCheckable) & ~Qt.ItemFlag.ItemIsEditable)
         on.setCheckState(Qt.CheckState.Checked if c.get("enabled", True) else Qt.CheckState.Unchecked)
-        # Fields without a column (key, slot, default_org, infer_wfs...) ride along here.
+        # Fields without a column (key, default_org, infer_wfs...) ride along here.
         on.setData(Qt.ItemDataRole.UserRole, c)
         self.table.setItem(r, 0, on)
         self.table.setItem(r, 1, QTableWidgetItem(c.get("label", "")))
@@ -348,11 +349,11 @@ class SourcesDialog(QDialog):
         kind.addItems(sources.TYPES)
         kind.setCurrentText(c.get("type", "ckan"))
         self.table.setCellWidget(r, 2, kind)
-        use = QComboBox()
-        for key, label in USE_LABELS.items():
-            use.addItem(label, key)
-        use.setCurrentIndex(max(0, use.findData(c.get("use", "both"))))
-        self.table.setCellWidget(r, 3, use)
+        optional = QTableWidgetItem()
+        optional.setFlags((optional.flags() | Qt.ItemFlag.ItemIsUserCheckable) & ~Qt.ItemFlag.ItemIsEditable)
+        optional.setCheckState(Qt.CheckState.Checked if c.get("optional") else Qt.CheckState.Unchecked)
+        optional.setToolTip("Fetch updates leaves it alone: only its own Fetch button fetches it")
+        self.table.setItem(r, COL_OPTIONAL, optional)
         self.table.setItem(r, 4, QTableWidgetItem(c.get("url", "")))
         self.table.setItem(r, 5, QTableWidgetItem(c.get("prefix", "")))
         self.table.setItem(r, 6, QTableWidgetItem(c.get("region", "")))
@@ -365,20 +366,19 @@ class SourcesDialog(QDialog):
             text = lambda col: (self.table.item(r, col).text().strip() if self.table.item(r, col) else "")
             c.update(enabled=self.table.item(r, 0).checkState() == Qt.CheckState.Checked,
                      label=text(1), type=self.table.cellWidget(r, 2).currentText(),
-                     use=self.table.cellWidget(r, 3).currentData(), url=text(4), prefix=text(5),
+                     optional=self.table.item(r, COL_OPTIONAL).checkState() == Qt.CheckState.Checked,
+                     url=text(4), prefix=text(5),
                      region=text(6) or "Other")
             orgs = [o.strip() for o in text(7).split(",") if o.strip()]
             if orgs or c["type"] == "ckan":
                 c["organisations"] = orgs
             if not c.get("key"):
                 c["key"] = c["label"] or f"source{r + 1}"
-            # Sources in one region replace each other (see FetchTask keep_slots).
-            c["slot"] = c["region"].casefold() if c["region"] != "Other" else c["key"]
             out.append(c)
         return sources.validate(out)
 
     def add_row(self):
-        self._append({"enabled": True, "label": "New source", "type": "geonetwork", "use": "both",
+        self._append({"enabled": True, "label": "New source", "type": "geonetwork", "optional": False,
                       "url": "https://", "prefix": "", "region": "Other"})
 
     def remove_row(self):

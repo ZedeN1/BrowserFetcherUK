@@ -41,8 +41,13 @@ class BrowserFetcherPlugin:
     def run(self):
         if self.dialog is None:
             from .dialog import BrowserFetcherDialog
-            self.dialog = BrowserFetcherDialog(self.iface, self.iface.mainWindow())
+            # No parent: a window of its own (taskbar entry, minimise, can go behind QGIS),
+            # not one held on top of the QGIS window.
+            self.dialog = BrowserFetcherDialog(self.iface)
+            self.dialog.setWindowIcon(QIcon(os.path.join(self.plugin_dir, 'icon.png')))
+        if self.dialog.isMinimized():
+            self.dialog.showNormal()
         self.dialog.show()
         self.dialog.raise_()
         self.dialog.activateWindow()
-        self.dialog.refresh_status()
+        self.dialog.opened()

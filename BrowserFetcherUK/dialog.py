@@ -1,39 +1,91 @@
-import os
-from collections import Counter
-from datetime import datetime, timedelta, timezone
-
-from qgis.PyQt.QtCore import Qt, QRect, pyqtSignal
+from qgis.PyQt.QtCore import Qt, QRect, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QBrush, QColor
-from qgis.PyQt.QtWidgets import (QApplication, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout,
-                                 QGroupBox, QLabel, QPushButton, QCheckBox, QComboBox, QLineEdit,
-                                 QSpinBox, QTreeWidget, QTreeWidgetItem, QHeaderView, QProgressBar,
-                                 QTextBrowser, QMessageBox, QFileDialog, QWidget, QInputDialog,
-                                 QStyle, QStyleOptionButton, QToolButton, QMenu)
+from qgis.PyQt.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QVBoxLayout, QHBoxLayout,
+                                 QGridLayout, QGroupBox, QLabel, QPushButton, QCheckBox, QComboBox,
+                                 QLineEdit, QSpinBox, QTreeWidget, QTreeWidgetItem, QHeaderView,
+                                 QProgressBar, QTextBrowser, QMessageBox, QFileDialog, QWidget,
+                                 QInputDialog, QStyle, QStyleOptionButton, QToolButton, QMenu,
+                                 QFormLayout)
 from qgis.core import QgsApplication
-from qgis.gui import QgsCollapsibleGroupBox, QgsFileWidget
+from qgis.gui import QgsFileWidget
 
 from . import changes, connections, ngdstyles, oskeys, sources, store
 from .editors import CustomConnectionsDialog, OsKeysDialog, SourcesDialog
-from .fetch import FetchTask, StatusTask
+from .fetch import SourceTask, StatusTask, merge, source_changes
 
 TITLE = "Browser Fetcher UK"
-EVY_TOOLTIP = ("For Edenvale Young staff: share one copy of the connection list through the\n"
-               "shared folder on the O: drive, and add the Ordnance Survey and LIDAR connections\n"
-               "that go through the Niagara proxy (these only work on the EVY VPN).\n"
+EVY_TOOLTIP = ("For Edenvale Young staff: add the Ordnance Survey and LIDAR connections that go\n"
+               "through the Niagara proxy (these only work on the EVY VPN), and use the shared\n"
+               "folder on the O: drive (ticking or unticking this sets Shared folder to match).\n"
                "Not EVY staff? Untick it; the choice is remembered.")
-CHANGE_COLOURS = {"New": "#2e7d32", "Removed": "#c62828", "Updated": "#b36b00",
-                  "Retired": "#b36b00", "Reinstated": "#2e7d32"}
+UPDATES = {"Updated", "Renamed", "Retired", "Reinstated"}
+GREEN, RED, AMBER = (46, 125, 50), (198, 40, 40), (214, 160, 0)
+# Changes table: text colour of the Change column, and the row tint (readable on light and dark themes).
+CHANGE_COLOURS = {"New": "#2e7d32", "Removed": "#c62828", **{k: "#b36b00" for k in UPDATES}}
+ROW_TINTS = {"New": GREEN, "Removed": RED, **{k: AMBER for k in UPDATES}}
 WARN = "#b36b00"
+ERROR = "#c62828"
 # Changes list choices besides the history files.
 PENDING, LAST_APPLIED = "pending", "applied"
 # Changes table: a tick column, then the change columns.
 COL_CHECK = 0
 TABLE_COLUMNS = [""] + changes.COLUMNS
-UPDATES = {"Updated", "Renamed", "Retired", "Reinstated"}
+SETTINGS_WIDTH = 340
+REFRESH_MS = 60 * 1000  # re-read the folders while the window is open (ages, colleagues' fetches)
 
 _CHECK_STYLE = {Qt.CheckState.Checked: QStyle.StateFlag.State_On,
                 Qt.CheckState.Unchecked: QStyle.StateFlag.State_Off,
                 Qt.CheckState.PartiallyChecked: QStyle.StateFlag.State_NoChange}
+
+
+def _rgba(rgb, alpha):
+    return f"rgba({rgb[0]}, {rgb[1]}, {rgb[2]}, {alpha})"
+
+
+def _primary(button, on):
+    """Show a button as the next thing to press (the theme's highlight colour), or plain."""
+    if not (on and button.isEnabled()):
+        button.setStyleSheet("")
+        return
+    pal = QApplication.palette()
+    hl, text = pal.color(pal.ColorRole.Highlight), pal.color(pal.ColorRole.HighlightedText)
+    button.setStyleSheet(
+        f"QPushButton {{ background-color: {hl.name()}; color: {text.name()}; font-weight: bold;"
+        f" border: 1px solid {hl.darker(130).name()}; border-radius: 3px; padding: 4px 14px; }}"
+        f"QPushButton:hover {{ background-color: {hl.lighter(112).name()}; }}")
+
+
+def _bar_style(bar, state):
+    """state: ok, due (out of date), failed or busy (being fetched)."""
+    pal = QApplication.palette()
+    hl = pal.color(pal.ColorRole.Highlight)
+    bg = {"due": _rgba(AMBER, 70), "failed": _rgba(RED, 60)}.get(state, "palette(base)")
+    weight = "font-weight: bold;" if state in ("due", "failed") else ""
+    bar.setStyleSheet(
+        f"QProgressBar {{ border: 1px solid palette(mid); border-radius: 3px; text-align: center;"
+        f" background-color: {bg}; color: palette(text); min-height: 20px; {weight} }}"
+        f"QProgressBar::chunk {{ background-color: {_rgba((hl.red(), hl.green(), hl.blue()), 110)};"
+        f" border-radius: 2px; }}")
+
+
+def _ago(iso):
+    minutes = store.age_minutes(iso)
+    if minutes < 1:
+        return "just now"
+    if minutes < 60:
+        return f"{int(minutes)} min ago"
+    if minutes < 48 * 60:
+        return f"{int(minutes // 60)} h ago"
+    return f"{int(minutes // 1440)} days ago"
+
+
+def _summary_html(rows):
+    """'12 new, 3 updated' with each kind in its table colour (a legend for the row colours)."""
+    if not rows:
+        return "no changes"
+    c = changes.counts(rows)
+    return ", ".join(f"<span style='color:{CHANGE_COLOURS.get(k, 'palette(text)')}'><b>{c[k]:,}</b> "
+                     f"{k.lower()}</span>" for k in changes.CHANGE_ORDER if k in c)
 
 
 class _CheckHeader(QHeaderView):
@@ -83,112 +135,116 @@ class _CheckHeader(QHeaderView):
             super().mouseReleaseEvent(event)
 
 
+class _CatalogueRow:
+    """One catalogue in the Catalogues box: name, bar (age, or progress while fetching), Fetch, Stop."""
+
+    def __init__(self, src):
+        self.src = src
+        self.task = None
+        self.label = QLabel(src.LABEL)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(True)
+        self.bar.setRange(0, 1)
+        self.bar.setValue(0)
+        self.fetch_btn = QPushButton("Fetch")
+        self.fetch_btn.setToolTip(f"Fetch {src.LABEL} now, whatever its age. An unfinished fetch "
+                                  f"carries on where it stopped.")
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setToolTip("Stop fetching this catalogue. Pages fetched so far are kept: its "
+                                 "next fetch carries on from there.")
+        for b in (self.fetch_btn, self.stop_btn):
+            b.setAutoDefault(False)
+
+
 class BrowserFetcherDialog(QDialog):
     def __init__(self, iface, parent=None):
         super().__init__(parent)
         self.iface = iface
-        self.task = None          # running FetchTask
         self.status_task = None   # running StatusTask
         self.status = None        # last finished StatusTask
+        self.auto_fetch = False   # run Fetch updates once the folders have been read (window opened)
         self.refresh_again = False
+        self.merged = None        # every catalogue's cache merged: what Apply writes
+        self.data_sig = None      # what the Changes list was built from
         self.rows = []            # rows shown in the Changes table
         self.pending = []         # what Apply would change
-        self.bars = {}            # source key -> (label, progress bar) while fetching
+        self.catalogues = {}      # source key -> _CatalogueRow
         self.choices = store.read_json(store.CHOICES_PATH) or {}  # row key -> ticked, as changed by the user
         self.defaults = {}        # row key -> ticked by default
-        self.target = []          # connections the latest copy would give
+        self.target = []          # connections the fetched catalogues would give
         self.setWindowTitle(TITLE)
-        self.resize(900, 800)
+        # A normal window: minimise, maximise and close buttons (a dialog only has close).
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowCloseButtonHint)
+        self.resize(940, 780)
 
-        layout = QVBoxLayout(self)
+        outer = QHBoxLayout(self)
+        main = QWidget()
+        layout = QVBoxLayout(main)
+        layout.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(main, 1)
 
-        # --- Status ---
-        box = QGroupBox("Status")
-        grid = QGridLayout(box)
-        self.copy_label = QLabel("Reading the data folder...")
-        self.sources_label = QLabel()
-        self.sources_label.setStyleSheet("color: gray;")
-        self.browser_label = QLabel()
-        self.lock_label = QLabel()
-        self.lock_label.setStyleSheet(f"color: {WARN};")
-        self.lock_label.hide()
-        for row, label in enumerate((self.copy_label, self.sources_label, self.browser_label,
-                                     self.lock_label)):
-            label.setWordWrap(True)
-            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            grid.addWidget(label, row, 0)
-        side = QVBoxLayout()
-        self.evy_cb = QCheckBox("EVY staff")
-        self.evy_cb.setToolTip(EVY_TOOLTIP)
-        side.addWidget(self.evy_cb)
-        refresh = QPushButton("Refresh")
-        refresh.setToolTip("Read the shared and local folders again")
-        refresh.clicked.connect(self.refresh_status)
-        side.addWidget(refresh)
-        side.addStretch()
-        grid.addLayout(side, 0, 1, 4, 1)
-        grid.setColumnStretch(0, 1)
-        layout.addWidget(box)
-
-        # --- Fetch ---
-        btns = QHBoxLayout()
-        self.fetch_btn = QPushButton()
-        self.fetch_btn.setToolTip(
-            "Fetch the catalogues into a new copy of the connection list (under a minute).\n"
-            "England comes from data.gov.uk, which lacks some DEFRA datasets (mostly Marine\n"
-            "Management Organisation) and lists some retired services; datasets found by the\n"
-            "last slow fetch are kept. Does not change your QGIS Browser: use Apply for that.")
-        self.fetch_btn.clicked.connect(lambda: self.fetch(False))
-        self.full_btn = QPushButton()
-        self.full_btn.setToolTip(
-            "As Fast fetch, but England comes from the complete DEFRA catalogue.\n"
-            "Very slow: an hour or more. Progress is saved after every page, so it can be\n"
-            "cancelled and resumed later. Does not change your QGIS Browser.")
-        self.full_btn.clicked.connect(lambda: self.fetch(True))
-        self.copy_btn = QPushButton("Copy slow fetch to shared folder...")
-        self.copy_btn.setToolTip("Your local copy comes from a slow fetch and is newer than the shared "
-                                 "copy:\nshare it with everyone instead of running the slow fetch again.")
-        self.copy_btn.clicked.connect(self.copy_to_shared)
-        self.copy_btn.hide()
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setEnabled(False)
-        self.cancel_btn.setToolTip("Stop the fetch. Pages fetched so far are kept and the next "
-                                   "fetch of the same kind carries on from there.")
-        self.cancel_btn.clicked.connect(self.cancel)
-        for b in (self.fetch_btn, self.full_btn, self.copy_btn, self.cancel_btn):
-            btns.addWidget(b)
-        btns.addStretch()
-        layout.addLayout(btns)
-
-        # One progress bar per source while fetching (they run in parallel).
-        self.progress_box = QWidget()
-        self.progress_grid = QGridLayout(self.progress_box)
-        self.progress_grid.setContentsMargins(0, 0, 0, 0)
-        self.progress_grid.setColumnStretch(1, 1)
-        self.progress_box.hide()
-        layout.addWidget(self.progress_box)
-
-        # --- Changes and Apply ---
-        chg = QGroupBox("Changes")
-        cl = QVBoxLayout(chg)
+        # --- Top: the user's Browser, Settings ---
         top = QHBoxLayout()
-        top.addWidget(QLabel("Show"))
+        self.browser_label = QLabel()
+        self.browser_label.setWordWrap(True)
+        top.addWidget(self.browser_label, 1)
+        self.settings_btn = QPushButton("Settings  »")
+        self.settings_btn.setCheckable(True)
+        self.settings_btn.setToolTip("Folders, refetch ages, custom connections, catalogues, OS keys, "
+                                     "backups and the log")
+        self.settings_btn.toggled.connect(self._toggle_settings)
+        top.addWidget(self.settings_btn, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(top)
+        self.notice_label = QLabel()
+        self.notice_label.setWordWrap(True)
+        self.notice_label.linkActivated.connect(self._notice_link)
+        self.notice_label.hide()
+        layout.addWidget(self.notice_label)
+
+        # --- Catalogues: one row each, fetched on their own or all out-of-date ones at once ---
+        cat = QGroupBox("1. Fetch the catalogues")
+        cl = QVBoxLayout(cat)
+        self.catalogue_grid = QGridLayout()
+        self.catalogue_grid.setColumnStretch(1, 1)
+        cl.addLayout(self.catalogue_grid)
+        crow = QHBoxLayout()
+        self.fetch_hint = QLabel()
+        self.fetch_hint.setStyleSheet("color: gray;")
+        self.fetch_hint.setWordWrap(True)
+        crow.addWidget(self.fetch_hint, 1)
+        self.share_btn = QPushButton("Copy to shared folder...")
+        self.share_btn.setToolTip("Your own fetch of an optional catalogue is newer than the shared one:\n"
+                                  "share it with everyone instead of fetching it again.")
+        self.share_btn.clicked.connect(self.copy_to_shared)
+        self.share_btn.hide()
+        crow.addWidget(self.share_btn)
+        self.update_btn = QPushButton("Fetch updates")
+        self.update_btn.clicked.connect(self.fetch_updates)
+        crow.addWidget(self.update_btn)
+        cl.addLayout(crow)
+        layout.addWidget(cat)
+
+        # --- Changes ---
+        chg = QGroupBox("2. Tick the changes to apply to your QGIS Browser")
+        gl = QVBoxLayout(chg)
+        show = QHBoxLayout()
+        show.addWidget(QLabel("Show"))
         self.view_combo = QComboBox()
         self.view_combo.currentIndexChanged.connect(self._show_changes)
-        top.addWidget(self.view_combo, 1)
+        show.addWidget(self.view_combo, 1)
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText("Filter...")
         self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.textChanged.connect(self._filter_rows)
-        top.addWidget(self.filter_edit, 1)
-        cl.addLayout(top)
+        show.addWidget(self.filter_edit, 1)
+        gl.addLayout(show)
         self.table = QTreeWidget()
         header = _CheckHeader(self.table)
         self.table.setHeader(header)
         self.table.setHeaderLabels(TABLE_COLUMNS)
         self.table.setRootIsDecorated(False)
         self.table.setSortingEnabled(True)
-        self.table.setAlternatingRowColors(True)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(COL_CHECK, QHeaderView.ResizeMode.Fixed)
         header.setMinimumSectionSize(24)
@@ -198,158 +254,239 @@ class BrowserFetcherDialog(QDialog):
         self.table.headerItem().setToolTip(COL_CHECK, "Tick or untick all listed changes")
         self.table.itemChanged.connect(self._tick_changed)
         self.table.setMinimumHeight(200)
-        cl.addWidget(self.table, 1)
+        gl.addWidget(self.table, 1)
         bottom = QHBoxLayout()
         self.counts_label = QLabel()
         bottom.addWidget(self.counts_label, 1)
-        # Everything starts ticked as Default would, so most people never need this.
-        self.select_btn = QToolButton()
-        self.select_btn.setText("Select")
-        self.select_btn.setToolTip("Tick or untick groups of the listed changes")
-        self.select_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        menu = QMenu(self.select_btn)
+        # Everything starts ticked as Default ticks would, so most people never need this.
+        self.tick_btn = QToolButton()
+        self.tick_btn.setText("Tick")
+        self.tick_btn.setToolTip("Tick or untick groups of the listed changes")
+        self.tick_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(self.tick_btn)
         for text, slot, tip in (
-                ("Default", self._select_default,
+                ("Default ticks", self._select_default,
                  "Everything except connections that look like your own (old-script style names "
                  "whose URLs come from no catalogue the plugin knows); forgets your ticks"),
-                ("None", lambda: self._select(lambda r: False), "Untick every listed change"),
-                ("Also new", lambda: self._select(lambda r: r["Change"] == "New", add=True),
+                ("Untick all", lambda: self._select(lambda r: False), "Untick every listed change"),
+                ("Tick all new", lambda: self._select(lambda r: r["Change"] == "New", add=True),
                  "Also tick every new dataset"),
-                ("Also updated", lambda: self._select(lambda r: r["Change"] in UPDATES, add=True),
+                ("Tick all updated", lambda: self._select(lambda r: r["Change"] in UPDATES, add=True),
                  "Also tick every updated, renamed, retired or reinstated dataset"),
-                ("Also removed", lambda: self._select(lambda r: r["Change"] == "Removed", add=True),
+                ("Tick all removed", lambda: self._select(lambda r: r["Change"] == "Removed", add=True),
                  "Also tick every removed dataset")):
             action = menu.addAction(text)
             action.setToolTip(tip)
             action.triggered.connect(slot)
         menu.setToolTipsVisible(True)
-        self.select_btn.setMenu(menu)
-        bottom.addWidget(self.select_btn)
+        self.tick_btn.setMenu(menu)
+        bottom.addWidget(self.tick_btn)
         self.save_csv_btn = QPushButton("Save CSV...")
+        self.save_csv_btn.setToolTip("Save the listed changes as a CSV file")
         self.save_csv_btn.clicked.connect(self.save_csv)
         bottom.addWidget(self.save_csv_btn)
-        self.apply_btn = QPushButton("Apply to QGIS Browser")
-        self.apply_btn.setToolTip("Make the ticked changes in the QGIS Browser. No downloading: reads the "
-                                  "copy in the shared or local folder.\nA backup of all your connections "
-                                  "is saved first (Settings > Restore backup). Connections you added\n"
-                                  "yourself are never touched unless they are ticked in the list.")
-        self.apply_btn.clicked.connect(self.apply)
-        font = self.apply_btn.font()
-        font.setBold(True)
-        self.apply_btn.setFont(font)
-        bottom.addWidget(self.apply_btn)
-        cl.addLayout(bottom)
+        gl.addLayout(bottom)
         layout.addWidget(chg, 1)
 
-        # --- Settings ---
-        sett = QgsCollapsibleGroupBox("Settings")
-        sett.setCollapsed(True)
-        sg = QGridLayout(sett)
-        sg.addWidget(QLabel("Shared folder"), 0, 0)
-        self.shared_widget = QgsFileWidget()
-        self.shared_widget.setStorageMode(QgsFileWidget.StorageMode.GetDirectory)
-        self.shared_widget.setToolTip("Holds the copy of the connection list shared by everyone "
-                                      "(used when EVY staff is ticked)")
-        sg.addWidget(self.shared_widget, 0, 1, 1, 3)
-        sg.addWidget(QLabel("Local folder"), 1, 0)
-        self.local_widget = QgsFileWidget()
-        self.local_widget.setStorageMode(QgsFileWidget.StorageMode.GetDirectory)
-        self.local_widget.setToolTip("Holds your own copy of the connection list (used when EVY staff "
-                                     "is not ticked, or the shared folder cannot be reached)")
-        sg.addWidget(self.local_widget, 1, 1, 1, 3)
-        self.reuse_spin = QSpinBox()
-        self.reuse_spin.setRange(0, 24 * 30)
-        self.reuse_spin.setSuffix(" h")
-        self.reuse_spin.setSpecialValueText("never (always fetch)")
-        self.reuse_spin.setToolTip("Fast fetch does not fetch when the copy is younger than this;\n"
-                                   "0 = always fetch")
-        sg.addWidget(QLabel("Fast fetch: reuse a copy younger than"), 2, 0, 1, 2)
-        sg.addWidget(self.reuse_spin, 2, 2)
-        self.slow_spin = QSpinBox()
-        self.slow_spin.setRange(0, 3650)
-        self.slow_spin.setSuffix(" days")
-        self.slow_spin.setSpecialValueText("never")
-        self.slow_spin.setToolTip("Fast fetch suggests a slow fetch when the last one is older than "
-                                  "this;\n0 = never suggest")
-        sg.addWidget(QLabel("Suggest a slow fetch when the last one is older than"), 3, 0, 1, 2)
-        sg.addWidget(self.slow_spin, 3, 2)
-        row = QHBoxLayout()
-        first_row = True
-        for text, slot, tip in (
-                ("Custom connections...", self.edit_custom,
-                 "Built-in and your own connections added on every update: tick which to use, import, export"),
-                ("Catalogue sources...", self.edit_sources,
-                 "Which catalogues are searched: URLs, naming, import / export"),
-                ("OS Data Hub keys...", self.edit_os_keys,
-                 "Your own Ordnance Survey API keys (Open and Premium): adds the OS Data Hub connections"),
-                ("Reset folders", self._reset_folders, "Back to the default folders"),
-                ("Restore backup...", self.restore_backup,
-                 "Put the Browser connections back as they were before an Apply or removal"),
-                ("Remove old script connections...", self.remove_legacy,
-                 "Remove connections added by the old AddConnectionsToQGIS.py script\n"
-                 "(names like 'WMS UK EA: ...' that this plugin did not add)"),
-                ("Remove plugin connections...", self.remove_owned,
-                 "Remove every connection this plugin added"),
-                ("Export XML...", self.export_xml,
-                 "Save the connections as QGIS XML files, for Settings > Options > Import connections")):
+        # --- OK / Cancel / Apply ---
+        end = QHBoxLayout()
+        self.message_label = QLabel()
+        self.message_label.setWordWrap(True)
+        self.message_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        end.addWidget(self.message_label, 1)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                        | QDialogButtonBox.StandardButton.Cancel
+                                        | QDialogButtonBox.StandardButton.Apply)
+        self.ok_btn = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.apply_btn = self.buttons.button(QDialogButtonBox.StandardButton.Apply)
+        cancel_btn = self.buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        apply_tip = ("Make the ticked changes in your QGIS Browser (nothing is downloaded).\n"
+                     "A backup of all your connections is saved first (Settings > Restore backup).\n"
+                     "Connections you added yourself are never touched unless they are ticked.")
+        self.apply_btn.setToolTip(apply_tip + "\nThe window stays open; unticked changes stay listed.")
+        self.ok_btn.setToolTip("Apply the ticked changes and close the window.")
+        cancel_btn.setToolTip("Close without applying. Fetches carry on in the background.")
+        self.buttons.accepted.connect(self.ok)
+        self.buttons.rejected.connect(self.reject)
+        self.apply_btn.clicked.connect(self.apply)
+        end.addWidget(self.buttons)
+        layout.addLayout(end)
+
+        # --- Settings panel (opens to the right) ---
+        self.settings_panel = self._settings_panel()
+        self.settings_panel.hide()
+        outer.addWidget(self.settings_panel)
+
+        self._load_settings()
+        self.evy_cb.toggled.connect(self._evy_changed)
+        self.shared_cb.toggled.connect(self._settings_changed)
+        self.shared_widget.fileChanged.connect(self._settings_changed)
+        self.local_widget.fileChanged.connect(self._settings_changed)
+        self.fast_spin.valueChanged.connect(lambda v: self._age_changed("refetch_fast_hours", v))
+        self.auto_cb.toggled.connect(lambda on: store.set_setting("auto_fetch", on))
+        # Enter in the filter box must not press OK (apply and close).
+        for b in self.findChildren(QPushButton):
+            b.setAutoDefault(False)
+            b.setDefault(False)
+        self.timer = QTimer(self)
+        self.timer.setInterval(REFRESH_MS)
+        self.timer.timeout.connect(self.refresh_status)
+        self._build_catalogues()
+        self._show_browser()
+        self._update_buttons()
+
+    def _settings_panel(self):
+        panel = QWidget()
+        panel.setFixedWidth(SETTINGS_WIDTH)
+        pl = QVBoxLayout(panel)
+        pl.setContentsMargins(0, 0, 0, 0)
+
+        def button(box, text, slot, tip):
             b = QPushButton(text)
             b.setToolTip(tip)
             b.clicked.connect(slot)
-            row.addWidget(b)
-            if row.count() == 3 and first_row:
-                first_row = False
-                row.addStretch()
-                sg.addLayout(row, 4, 0, 1, 4)
-                row = QHBoxLayout()
-        row.addStretch()
-        sg.addLayout(row, 5, 0, 1, 4)
-        sg.setColumnStretch(3, 1)
-        layout.addWidget(sett)
+            box.addWidget(b)
 
-        # --- Log ---
-        log_box = QgsCollapsibleGroupBox("Log")
-        log_box.setCollapsed(True)
-        ll = QVBoxLayout(log_box)
+        general = QGroupBox("Data folders")
+        fl = QFormLayout(general)
+        self.evy_cb = QCheckBox("EVY staff")
+        self.evy_cb.setToolTip(EVY_TOOLTIP)
+        fl.addRow(self.evy_cb)
+        self.shared_cb = QCheckBox("Shared folder")
+        self.shared_cb.setToolTip("Fetch into, and apply from, a folder shared with your team (one person\n"
+                                  "fetches, everyone applies). Off: everything stays in your local folder.")
+        self.shared_widget = QgsFileWidget()
+        self.shared_widget.setStorageMode(QgsFileWidget.StorageMode.GetDirectory)
+        self.shared_widget.setToolTip("Holds the fetched catalogues shared by everyone")
+        self.shared_cb.toggled.connect(self.shared_widget.setEnabled)
+        fl.addRow(self.shared_cb, self.shared_widget)
+        self.local_widget = QgsFileWidget()
+        self.local_widget.setStorageMode(QgsFileWidget.StorageMode.GetDirectory)
+        self.local_widget.setToolTip("Holds your own fetched catalogues (used when Shared folder is not "
+                                     "ticked, or the shared folder cannot be reached)")
+        fl.addRow("Local folder", self.local_widget)
+        reset = QPushButton("Reset folders")
+        reset.setToolTip("Back to the default folders")
+        reset.clicked.connect(self._reset_folders)
+        fl.addRow(reset)
+        pl.addWidget(general)
+
+        ages = QGroupBox("Out of date after")
+        al = QGridLayout(ages)
+        al.setColumnStretch(1, 1)
+        self.fast_spin = QSpinBox()
+        self.fast_spin.setRange(0, 24 * 30)
+        self.fast_spin.setSuffix(" h")
+        self.fast_spin.setSpecialValueText("never (own Fetch only)")
+        self.fast_spin.setToolTip("Catalogues fetched longer ago than this are fetched again by Fetch "
+                                  "updates;\nnever: only with their own Fetch button. Optional catalogues "
+                                  "(Catalogues...)\nare never fetched by Fetch updates.")
+        al.addWidget(QLabel("Catalogues"), 0, 0)
+        al.addWidget(self.fast_spin, 0, 1)
+        self.auto_cb = QCheckBox("Fetch updates when the window opens")
+        self.auto_cb.setToolTip("Each time you open this window, fetch the out-of-date catalogues in the\n"
+                                "background (not when the shared folder cannot be reached)")
+        al.addWidget(self.auto_cb, 1, 0, 1, 2)
+        pl.addWidget(ages)
+
+        conns = QGroupBox("Connections")
+        cl = QVBoxLayout(conns)
+        button(cl, "Custom connections...", self.edit_custom,
+               "Built-in and your own connections: tick which to use, import, export")
+        button(cl, "OS Data Hub keys...", self.edit_os_keys,
+               "Your own Ordnance Survey API keys (Open and Premium): adds the OS Data Hub connections")
+        button(cl, "Catalogues...", self.edit_sources,
+               "Which catalogues are fetched: URLs, naming, import / export")
+        button(cl, "Export XML...", self.export_xml,
+               "Save the connections as QGIS XML files, for Settings > Options > Import connections")
+        pl.addWidget(conns)
+
+        undo = QGroupBox("Backups and removal")
+        ul = QVBoxLayout(undo)
+        button(ul, "Restore backup...", self.restore_backup,
+               "Put the Browser connections back as they were before an Apply or removal")
+        button(ul, "Remove old script connections...", self.remove_legacy,
+               "Remove connections added by the old AddConnectionsToQGIS.py script\n"
+               "(names like 'WMS UK EA: ...' that this plugin did not add)")
+        button(ul, "Remove plugin connections...", self.remove_owned,
+               "Remove every connection this plugin added")
+        pl.addWidget(undo)
+
+        log = QGroupBox("Log")
+        ll = QVBoxLayout(log)
         self.log_box = QTextBrowser()
-        self.log_box.setMaximumHeight(140)
         ll.addWidget(self.log_box)
-        layout.addWidget(log_box)
-        self.log_group = log_box
+        pl.addWidget(log, 1)
+        return panel
 
-        close_row = QHBoxLayout()
-        close_row.addStretch()
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.close)
-        close_row.addWidget(close_btn)
-        layout.addLayout(close_row)
+    def _toggle_settings(self, on):
+        self.settings_btn.setText("Settings  «" if on else "Settings  »")
+        grow = SETTINGS_WIDTH + self.layout().spacing()
+        width = self.width()
+        self.settings_panel.setVisible(on)
+        self.layout().activate()
+        if not (self.isMaximized() or self.isFullScreen()):
+            self.resize(width + (grow if on else -grow), self.height())
 
-        self._load_settings()
-        self.evy_cb.toggled.connect(self._settings_changed)
-        self.shared_widget.fileChanged.connect(self._settings_changed)
-        self.local_widget.fileChanged.connect(self._settings_changed)
-        self.reuse_spin.valueChanged.connect(lambda v: store.set_setting("reuse_hours", v))
-        self.slow_spin.valueChanged.connect(lambda v: store.set_setting("slow_days", v))
-        self._update_buttons()
+    def keyPressEvent(self, event):
+        # Enter (e.g. in the filter box) must not press OK, which applies and closes.
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            return
+        super().keyPressEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.timer.start()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
 
     # ------------------------------------------------------------------ settings
     def _load_settings(self):
         s = store.settings()
         self.evy_cb.setChecked(s["evy"])
+        self.shared_cb.setChecked(s["use_shared"])
+        self.shared_widget.setEnabled(s["use_shared"])
         self.shared_widget.setFilePath(s["shared"])
         self.local_widget.setFilePath(s["local"])
-        self.reuse_spin.setValue(s["reuse_hours"])
-        self.slow_spin.setValue(s["slow_days"])
+        self.fast_spin.setValue(s["fast_hours"])
+        self.auto_cb.setChecked(s["auto_fetch"])
 
     def _settings_changed(self, *args):
         store.save_settings(self.evy_cb.isChecked(), self.shared_widget.filePath() or store.SHARED_DEFAULT,
-                            self.local_widget.filePath() or store.LOCAL_DEFAULT)
+                            self.local_widget.filePath() or store.LOCAL_DEFAULT, self.shared_cb.isChecked())
         self.refresh_status()
+
+    def _age_changed(self, key, value):
+        store.set_setting(key, value)
+        self._show_catalogues()
+        self._update_buttons()
+
+    def _evy_changed(self, on):
+        """EVY staff use the shared folder on O:, others normally do not: follow, still changeable."""
+        self.shared_cb.blockSignals(True)
+        self.shared_cb.setChecked(on)
+        self.shared_widget.setEnabled(on)
+        self.shared_cb.blockSignals(False)
+        self._settings_changed()
 
     def _reset_folders(self):
         self.shared_widget.setFilePath(store.SHARED_DEFAULT)
         self.local_widget.setFilePath(store.LOCAL_DEFAULT)
 
+    def _notice_link(self, link):
+        if link == "not-evy":
+            self.evy_cb.setChecked(False)
+        elif link == "no-shared":
+            self.shared_cb.setChecked(False)
+
     # -------------------------------------------------------------------- status
+    def opened(self):
+        """The window was opened (toolbar / menu): read the folders, then Fetch updates if on."""
+        self.auto_fetch = store.settings()["auto_fetch"]
+        self.refresh_status()
+
     def refresh_status(self):
         """Read the folders in the background (an unreachable network drive can take a while)."""
         if self.status_task is not None:
@@ -366,148 +503,248 @@ class BrowserFetcherDialog(QDialog):
             self.refresh_status()
             return
         if not ok:
-            self.copy_label.setText(f"Could not read the data folder: {task.error}")
+            self._message(f"Could not read the data folder: {task.error}", ERROR)
             return
         self.status = task
-        self._show_status()
-        self._fill_view_combo()
+        self.merged = merge(task.caches, sources.enabled())
+        # Rebuild the Changes list only when what it is built from changed (keeps scroll and ticks).
+        sig = (self.evy_cb.isChecked(), tuple(sorted(
+            (k, (c or {}).get("fetched"), task.origins.get(k)) for k, c in task.caches.items())))
+        if sig != self.data_sig:
+            self.data_sig = sig
+            self._fill_view_combo()
+        self._show_notice()
+        self._show_catalogues()
         self._update_buttons()
+        if self.auto_fetch:
+            self.auto_fetch = False
+            # Off the VPN, fetching would go into the local folder, to be copied to the shared one.
+            if not task.fell_back and any(self._due(r) for r in self.catalogues.values()):
+                self.log("Window opened: fetching the out-of-date catalogues")
+                self.fetch_updates()
 
-    def _show_status(self):
-        st = self.status
-        where = "shared folder" if st.origin == "shared" else "local folder"
-        snap = st.snapshot
-        lines = []
-        if st.fell_back:
-            lines.append(f"<span style='color:{WARN}'>The shared folder cannot be reached (are you on "
-                         f"the EVY VPN?); using the local folder. Not EVY staff? Untick EVY staff.</span>")
-        if snap:
-            lines.append(f"<b>Latest copy</b> ({where}, {self._kind(snap)}): "
-                         f"{store.describe(snap['created'])}, by {snap.get('created_by', '?')}, "
-                         f"{len(snap.get('datasets', [])):,} datasets")
-            shared = st.shared_snapshot
-            if st.local_newer:
-                older = (f"the shared copy is from {store.describe(shared['created'])}" if shared
-                         else "the shared folder has no copy yet")
-                hint = ("<b>Copy slow fetch to shared folder</b> shares it" if st.can_copy_to_shared
-                        else "<b>Fast fetch</b> refreshes the shared copy in under a minute")
-                lines.append(f"<span style='color:{WARN}'>Your local copy is newer: {older}. "
-                             f"{hint}.</span>")
-        else:
-            lines.append(f"No copy of the connection list in the {where} yet: use <b>Fast fetch</b> "
-                         f"to create one.")
-        self.copy_label.setText("<br>".join(lines))
-        tip = [f"Local folder: {st.local_folder}"]
-        if st.evy:
-            tip.insert(0, f"Shared folder: {st.shared_folder}" + ("" if st.shared_ok else " (not reachable)"))
-        self.copy_label.setToolTip("\n".join(tip))
-        self.sources_label.setText(self._sources_text(snap))
-
+    def _show_browser(self):
         applied = store.read_applied()
         if applied and applied.get("applied"):
             text = (f"<b>Your QGIS Browser</b>: last applied {store.describe(applied['applied'])}, "
-                    f"{len(applied.get('connections', [])):,} connections")
-            if applied.get("created"):
-                text += f" (copy of {store.describe(applied['created']).split(' (')[0]})"
+                    f"{len(applied.get('connections', [])):,} connections from this plugin")
         else:
             text = "<b>Your QGIS Browser</b>: nothing applied by this plugin yet."
         self.browser_label.setText(text)
 
-        lock = st.lock
-        if lock and not lock["stale"] and not self._own_lock(lock):
-            self.lock_label.setText(
-                f"Fetch in progress by {lock.get('user', '?')} on {lock.get('host', '?')} "
-                f"since {store.hhmm(lock['started'])}, last activity {store.hhmm(lock['heartbeat'])}. "
-                f"Click Refresh to check again.")
-            self.lock_label.show()
-        elif lock and lock["stale"]:
-            self.lock_label.setText(
-                f"A fetch by {lock.get('user', '?')} stopped at {store.hhmm(lock['heartbeat'])} "
-                f"without finishing; the next fetch carries on from where it stopped.")
-            self.lock_label.show()
-        else:
-            self.lock_label.hide()
-
-    @staticmethod
-    def _kind(snap):
-        return "slow fetch" if snap.get("full") else "fast fetch"
-
-    @staticmethod
-    def _sources_text(snap):
-        """'England 617 (data.gov.uk) + 93 only in the slow fetch of 2026-09-22 · Scotland 625 · Wales 214'.
-        Dates only where they differ from the copy's own."""
-        if not snap:
-            return ""
-        created = store.parse_time(snap["created"]).astimezone().date()
-        counts = Counter(d.get("source") for d in snap.get("datasets", []))
-
-        def date(info):
-            when = info.get("fetched")
-            if not when:
-                return ""
-            day = store.parse_time(when).astimezone()
-            return "" if day.date() == created else f"{day:%Y-%m-%d}"
-
-        parts = []
-        for key, info in snap.get("sources", {}).items():
-            label = info.get("label", key)
-            region, _, detail = label.partition(" (")
-            n = counts.get(key, 0)
-            if info.get("carried"):
-                when = (f"{store.parse_time(info['fetched']).astimezone():%Y-%m-%d}"
-                        if info.get("fetched") else "earlier")
-                parts[-1:] = [f"{parts[-1]} + {n:,} only in the slow fetch of {when}"] if parts else []
-                continue
-            text = f"{region} {n:,}" + (f" ({detail}" if detail else "")
-            if not info.get("complete", True):
-                text += f" <span style='color:{WARN}'>(last fetch failed, kept from {date(info) or 'before'})</span>"
-            elif date(info):
-                text += f" (fetched {date(info)})"
-            parts.append(text)
-        return "Datasets: " + " · ".join(parts)
-
-    def _own_lock(self, lock):
-        return self.task is not None and lock.get("token") == self.task.lock.token
-
-    def _full_only_keys(self):
-        return {s.KEY for s in sources.for_fetch(True)} - {s.KEY for s in sources.for_fetch(False)}
-
-    def _fetch_folder(self, full):
-        """Where a fetch goes: the shared folder when reachable, except that a slow fetch
-        interrupted in the local folder (e.g. off the VPN) resumes there."""
+    def _show_notice(self):
         st = self.status
-        if (full and st.shared_ok and set(st.local_work_keys) & self._full_only_keys()
-                and not set(st.work_keys) & self._full_only_keys()):
+        lines = []
+        if st.fell_back and st.evy:
+            lines.append(f"The shared folder cannot be reached (are you on the EVY VPN?): using your "
+                         f"local folder. <a href='not-evy'>Not EVY staff?</a>")
+        elif st.fell_back:
+            lines.append(f"The shared folder {st.shared_folder} cannot be reached: using your local "
+                         f"folder. <a href='no-shared'>Stop using a shared folder</a>")
+        lock = st.legacy_lock
+        if lock and not lock["stale"]:
+            lines.append(f"An older version of the plugin on {lock.get('host', '?')} "
+                         f"({lock.get('user', '?')}) is fetching into this folder since "
+                         f"{store.hhmm(lock['started'])}: fetching waits until it has finished.")
+        self.notice_label.setText(f"<span style='color:{WARN}'>" + "<br>".join(lines) + "</span>")
+        self.notice_label.setVisible(bool(lines))
+        self.notice_label.setToolTip("\n".join(
+            ([f"Shared folder: {st.shared_folder}"] if st.use_shared else []) + [f"Local folder: {st.local_folder}"]))
+
+    # ---------------------------------------------------------------- catalogues
+    def _build_catalogues(self):
+        """One row per switched-on catalogue (again after the catalogues are edited)."""
+        running = {k: r.task for k, r in self.catalogues.items() if r.task}
+        while self.catalogue_grid.count():
+            w = self.catalogue_grid.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        self.catalogues = {}
+        for i, src in enumerate(sources.enabled()):
+            row = _CatalogueRow(src)
+            row.task = running.pop(src.KEY, None)
+            row.fetch_btn.clicked.connect(lambda _=False, r=row: self.fetch_catalogue(r))
+            row.stop_btn.clicked.connect(lambda _=False, r=row: r.task and r.task.cancel())
+            self.catalogue_grid.addWidget(row.label, i, 0)
+            self.catalogue_grid.addWidget(row.bar, i, 1)
+            self.catalogue_grid.addWidget(row.fetch_btn, i, 2)
+            self.catalogue_grid.addWidget(row.stop_btn, i, 3)
+            self.catalogues[src.KEY] = row
+            if row.task:
+                _bar_style(row.bar, "busy")
+            else:
+                row.bar.setFormat("Reading the data folder...")
+                _bar_style(row.bar, "ok")
+        if not self.catalogues:
+            label = QLabel("No catalogues are switched on (Settings > Catalogues).")
+            self.catalogue_grid.addWidget(label, 0, 0, 1, 4)
+        self._show_catalogues()
+
+    def _fetch_folder(self, key):
+        """Where a catalogue's fetch goes: the shared folder when reachable, except that a fetch
+        left unfinished in the local folder (e.g. off the VPN) carries on there."""
+        st = self.status
+        if st.shared_ok and key in st.local_work and key not in st.work:
             return st.local_folder
         return st.folder
 
-    def _folder_snapshot(self, folder):
+    def _work(self, key):
+        """(records fetched, total) of the catalogue's unfinished fetch, or None."""
         st = self.status
-        return st.shared_snapshot if folder == st.shared_folder and st.shared_ok else st.local_snapshot
+        return (st.local_work if self._fetch_folder(key) == st.local_folder else st.work).get(key)
 
-    def _resumable(self, full):
-        """Unfinished work for this kind of fetch in the folder it would use."""
+    def _failure(self, key):
+        """(when, error) of the catalogue's last failed fetch, if after its last completed one."""
         st = self.status
-        if not st:
+        fetched = (st.caches.get(key) or {}).get("fetched") or ""
+        tries = [(c["tried"], c.get("error") or "failed")
+                 for c in (st.shared_caches.get(key), st.local_caches.get(key))
+                 if c and c.get("tried") and c["tried"] > fetched]
+        return max(tries) if tries else None
+
+    def _busy_elsewhere(self, key):
+        """Lock info when someone else (or another QGIS) is fetching this catalogue right now."""
+        st = self.status
+        lock = st.locks.get(key) if st else None
+        row = self.catalogues.get(key)
+        if lock and not lock["stale"] and not (row and row.task and lock.get("token") == row.task.lock.token):
+            return lock
+        return None
+
+    def _due(self, row):
+        """Fetch updates would fetch this catalogue: not optional, never fetched or older than the
+        refetch age, and not being fetched or recently failed."""
+        st = self.status
+        if not st or row.src.optional or row.task or self._busy_elsewhere(row.src.KEY):
             return False
-        work = set(st.local_work_keys if self._fetch_folder(full) == st.local_folder else st.work_keys)
-        if full:
-            return bool(work & {s.KEY for s in sources.for_fetch(True)})
-        # Unfinished DEFRA pages belong to a slow fetch; a fast one only resumes its own sources.
-        return bool((work - self._full_only_keys()) & {s.KEY for s in sources.for_fetch(False)})
+        failure = self._failure(row.src.KEY)
+        if failure and store.age_minutes(failure[0]) < store.RETRY_HOURS * 60:
+            return False
+        fetched = (st.caches.get(row.src.KEY) or {}).get("fetched")
+        if not fetched:
+            return True
+        limit = store.settings()["fast_hours"]
+        return bool(limit) and store.age_minutes(fetched) >= limit * 60
+
+    def _show_catalogues(self):
+        """Each idle bar shows the catalogue's age (amber: out of date, red: last fetch failed)."""
+        st = self.status
+        for key, row in self.catalogues.items():
+            if row.task:
+                continue
+            row.bar.setRange(0, 1)
+            row.bar.setValue(0)
+            if not st:
+                continue
+            text, state, tip = self._catalogue_text(row)
+            row.bar.setFormat(text.replace("%", "%%"))
+            row.bar.setToolTip(tip)
+            _bar_style(row.bar, state)
+
+    def _catalogue_text(self, row):
+        st, src, key = self.status, row.src, row.src.KEY
+        cache = st.caches.get(key) or {}
+        fetched = cache.get("fetched")
+        info = (self.merged or {}).get("sources", {}).get(key, {})
+        tip = [src.LABEL + (" (optional)" if src.optional else "")]
+        lock = self._busy_elsewhere(key)
+        if lock:
+            tip.append(f"Lock: {store.lock_path(st.folder, key)}")
+            return (f"Being fetched by {lock.get('user', '?')} on {lock.get('host', '?')} since "
+                    f"{store.hhmm(lock['started'])}", "ok", "\n".join(tip))
+        if fetched:
+            total, used = info.get("total", 0), info.get("datasets", 0)
+            count = f"{total:,} dataset" + ("" if total == 1 else "s")
+            if info.get("dropped"):
+                count += f", {used:,} only here"
+            parts = [f"Fetched {_ago(fetched)}", count]
+            tip.append(f"Fetched {store.describe(fetched)}" +
+                       (f" by {cache['fetched_by']}" if cache.get("fetched_by") else ""))
+            if cache.get("records"):
+                tip.append(f"{cache['records']:,} catalogue records, {len(cache.get('datasets', [])):,} "
+                           f"with map services")
+            for other, n in (info.get("also_in") or {}).items():
+                tip.append(f"{n:,} also in {other}, so taken from there")
+            if info.get("dropped"):
+                tip.append(f"{used:,} only here, added from this catalogue")
+            origin = st.origins.get(key)
+            if key in st.local_newer:
+                parts.append("your own fetch, newer than the shared one")
+            tip.append(f"From the {origin} folder: "
+                       f"{st.shared_folder if origin == 'shared' else st.local_folder}")
+            if cache.get("changes"):
+                tip.append(f"Compared with its previous fetch: {cache['changes']}")
+        else:
+            parts = ["Optional, not fetched" if src.optional else "Not fetched yet"]
+        mine = [r for r in self.pending if r.get("Source") == src.LABEL]
+        ticked = [r for r in mine if self._ticked(r)]
+        if ticked:
+            parts.append(f"{len(ticked):,} change" + ("" if len(ticked) == 1 else "s") + " to apply")
+        if mine:
+            tip.append(f"In the Changes list: {changes.summary(mine)}"
+                       + (f" ({len(mine) - len(ticked):,} unticked)" if len(ticked) < len(mine) else ""))
+        state = "ok"
+        failure = self._failure(key)
+        work = self._work(key)
+        if failure:
+            state = "failed"
+            parts.append(f"last fetch failed {_ago(failure[0])}")
+            tip.append(f"Last fetch failed {store.describe(failure[0])}: {failure[1]}")
+            if store.age_minutes(failure[0]) < store.RETRY_HOURS * 60:
+                tip.append(f"Fetch updates tries again {store.RETRY_HOURS} h after a failure; "
+                           f"Fetch tries now.")
+        if work:
+            done, total = work
+            parts.append(f"unfinished {done:,}" + (f" / {total:,}" if total else "") + ", Fetch carries on")
+        if self._due(row):
+            state = "due"
+            if fetched:
+                parts.append("out of date")
+        limit = store.settings()["fast_hours"]
+        tip.append("Optional: Fetch updates leaves it alone, use its Fetch button (Settings > Catalogues)"
+                   if src.optional else f"Fetch updates fetches it once it is {limit} h old" if limit
+                   else "Fetch updates leaves it alone: use its Fetch button (Settings)")
+        return " · ".join(parts), state, "\n".join(tip)
+
+    def _shareable(self):
+        """Optional catalogues whose own complete fetch is newer than the shared one (the others are
+        fetched into the shared folder by whoever opens the window next)."""
+        st = self.status
+        if not st or not st.shared_ok:
+            return []
+        return [k for k, r in self.catalogues.items()
+                if r.src.optional and k in st.local_newer and not r.task
+                and (st.local_caches.get(k) or {}).get("complete")]
 
     def _update_buttons(self):
-        busy = self.task is not None
         st = self.status
-        locked = bool(st and st.lock and not st.lock["stale"] and not self._own_lock(st.lock))
-        self.fetch_btn.setText("Resume fast fetch" if self._resumable(False) else "Fast fetch")
-        self.full_btn.setText("Resume slow fetch" if self._resumable(True) else "Slow fetch")
-        self.fetch_btn.setEnabled(not busy and st is not None and not locked)
-        self.full_btn.setEnabled(not busy and st is not None and not locked)
-        self.copy_btn.setVisible(bool(st and st.can_copy_to_shared) and not busy)
-        self.copy_btn.setEnabled(not locked)
-        self.apply_btn.setEnabled(not busy and bool(st and st.snapshot) and bool(self._ticked_rows()))
-        self.cancel_btn.setEnabled(busy)
+        for key, row in self.catalogues.items():
+            row.fetch_btn.setEnabled(st is not None and row.task is None and not self._busy_elsewhere(key))
+            row.stop_btn.setEnabled(row.task is not None)
+        due = [r for r in self.catalogues.values() if self._due(r)]
+        self.update_btn.setEnabled(st is not None and any(r.task is None for r in self.catalogues.values()))
+        _primary(self.update_btn, bool(due))
+        if due:
+            self.update_btn.setToolTip("Fetch the out-of-date catalogues (amber): "
+                                       + ", ".join(r.src.LABEL for r in due))
+        else:
+            self.update_btn.setToolTip("Fetch every catalogue that is out of date (Settings: refetch "
+                                       "ages). Everything is up to date now.")
+        running = [r for r in self.catalogues.values() if r.task]
+        if running:
+            hint = "Fetching " + ", ".join(r.src.LABEL for r in running) + ": you can keep working."
+        elif due:
+            hint = f"{len(due)} out of date: click Fetch updates."
+        elif st:
+            hint = "Everything is up to date."
+        else:
+            hint = ""
+        self.fetch_hint.setText(hint)
+        self.share_btn.setVisible(bool(self._shareable()))
+        ticked = bool(st and self.merged and self.merged.get("created") and self._ticked_rows())
+        self.apply_btn.setEnabled(ticked)
+        _primary(self.apply_btn, ticked)
+        _primary(self.ok_btn, ticked)
 
     # ------------------------------------------------------------------- changes
     @staticmethod
@@ -522,13 +759,12 @@ class BrowserFetcherDialog(QDialog):
         return current
 
     def _pending_rows(self):
-        """What Apply would change: the latest copy compared with the real Browser. Also sets
-        each row's default tick (off for rows that look like the user's own connections)."""
-        st = self.status
+        """What Apply would change: the fetched catalogues compared with the real Browser. Also
+        sets each row's default tick (off for rows that look like the user's own connections)."""
         self.defaults = {}
-        if not st or not st.snapshot:
+        if not self.merged or not self.merged.get("created"):
             return []
-        new = connections.build(st.snapshot, self.evy_cb.isChecked())
+        new = connections.build(self.merged, self.evy_cb.isChecked())
         self.target = new
         rows = changes.diff(self._browser_now(new), new)
         hosts = connections.known_hosts(new)
@@ -540,24 +776,32 @@ class BrowserFetcherDialog(QDialog):
     def _ticked(self, row):
         return self.choices.get(row["key"], self.defaults.get(row["key"], True))
 
+    def _history_label(self, path):
+        key = store.history_source(path)
+        when = store.history_label(path)
+        if key is None:
+            return f"Fetch of every catalogue, {when}"
+        labels = {c["key"]: c.get("label", c["key"]) for c in sources.load_config()}
+        return f"Fetch of {labels.get(key, key)}, {when}"
+
     def _fill_view_combo(self, select=None):
         self.pending = self._pending_rows()
         current = select or self.view_combo.currentData()
         self.view_combo.blockSignals(True)
         self.view_combo.clear()
-        self.view_combo.addItem("Apply would change: latest copy compared with your Browser", PENDING)
+        self.view_combo.addItem("Changes to apply: the fetched catalogues compared with your Browser", PENDING)
         applied = store.read_applied()
         if applied and applied.get("changes") is not None:
-            self.view_combo.addItem(f"Your last Apply ({store.describe(applied['applied'])})",
+            self.view_combo.addItem(f"Your last Apply, {store.describe(applied['applied'])}",
                                     LAST_APPLIED)
         if self.status and self.status.reachable:
-            where = "shared" if self.status.origin == "shared" else "local"
-            for path in store.change_files(self.status.snapshot_folder):
-                self.view_combo.addItem(f"Fetch into the {where} copy on {store.history_label(path)}", path)
+            for path in store.change_files(self.status.folder):
+                self.view_combo.addItem(self._history_label(path), path)
         index = self.view_combo.findData(current) if current else 0
         self.view_combo.setCurrentIndex(max(index, 0))
         self.view_combo.blockSignals(False)
         self._show_changes()
+        self._show_catalogues()
         self._update_buttons()
 
     def _show_changes(self, *args):
@@ -576,6 +820,7 @@ class BrowserFetcherDialog(QDialog):
             rows = []
         self.rows = rows
         pending = choice == PENDING
+        scroll = self.table.verticalScrollBar().value()
         self.table.blockSignals(True)
         self.table.setSortingEnabled(False)
         self.table.clear()
@@ -586,6 +831,11 @@ class BrowserFetcherDialog(QDialog):
             colour = CHANGE_COLOURS.get(r.get("Change"))
             if colour:
                 item.setForeground(1, QBrush(QColor(colour)))
+            tint = ROW_TINTS.get(r.get("Change"))
+            if tint:
+                brush = QBrush(QColor(*tint, 45))
+                for col in range(len(TABLE_COLUMNS)):
+                    item.setBackground(col, brush)
             if pending:
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(COL_CHECK, Qt.CheckState.Checked if self._ticked(r)
@@ -597,11 +847,12 @@ class BrowserFetcherDialog(QDialog):
         self.table.blockSignals(False)
         self.table.setColumnHidden(COL_CHECK, not pending)
         self.table.header().show_box = pending
-        self.select_btn.setVisible(pending)
+        self.tick_btn.setVisible(pending)
         for col in range(1, len(TABLE_COLUMNS) - 1):
             self.table.resizeColumnToContents(col)
         self.table.setColumnWidth(4, min(self.table.columnWidth(4), 420))
         self._filter_rows()
+        self.table.verticalScrollBar().setValue(scroll)
 
     def _style_item(self, item, row):
         """Remembered unticks (ignored) in grey italics; rows that look like the user's own
@@ -648,6 +899,7 @@ class BrowserFetcherDialog(QDialog):
         except OSError as e:
             self.log(f"Could not save your ticks: {e}")
         self._filter_rows()
+        self._show_catalogues()
         self._update_buttons()
 
     def _tick_changed(self, item, column):
@@ -699,19 +951,19 @@ class BrowserFetcherDialog(QDialog):
                                           for c in range(1, len(TABLE_COLUMNS)))
             item.setHidden(hide)
             shown += not hide
-        summary = changes.summary(self.rows)
+        summary = _summary_html(self.rows)
         pending = self.view_combo.currentData() == PENDING
         if pending and self.status:
-            if not self.status.snapshot:
-                summary = "No copy of the connection list yet: use Fast fetch"
+            if not self.merged or not self.merged.get("created"):
+                summary = "Nothing fetched yet: click <b>Fetch updates</b>."
             elif not self.rows:
-                summary = "Up to date: nothing to apply"
+                summary = "Your Browser is up to date: nothing to apply."
             else:
                 ticked = len(self._ticked_rows())
                 ignored = sum(self.choices.get(r["key"]) is False for r in self.rows)
-                summary = f"{summary}; {ticked:,} ticked" + (f", {ignored:,} ignored" if ignored else "")
+                summary = f"{summary}; <b>{ticked:,}</b> ticked" + (f", {ignored:,} ignored" if ignored else "")
         if text:
-            summary += f" ({shown} shown)"
+            summary += f" ({shown:,} shown)"
         self.counts_label.setText(summary)
         visible = self._items() if pending else []
         ticks = sum(i.checkState(COL_CHECK) == Qt.CheckState.Checked for i in visible)
@@ -744,17 +996,22 @@ class BrowserFetcherDialog(QDialog):
                      + ("Older copies are kept." if not ngdstyles.missing() else
                         "Those connections show without OS styling until the next Apply.") + "</span>")
 
+    def ok(self):
+        """Apply the ticked changes (if any) and close."""
+        if self.apply_btn.isEnabled() and not self.apply():
+            return
+        self.accept()
+
     def apply(self):
-        """Write the latest copy to the QGIS Browser. The copy is already on disk; the network is
-        only used for the OS NGD style sheets (missing or more than 30 days old)."""
+        """Write the ticked changes to the QGIS Browser; the list then shows what is left (the
+        unticked ones). The catalogues are already on disk; the network is only used for the OS
+        NGD style sheets (missing or more than 30 days old). Returns True when applied."""
         st = self.status
-        if not st or not st.snapshot:
-            return
         rows = self._ticked_rows()
-        if not rows:
-            return
+        if not st or not self.merged or not rows:
+            return False
         evy = self.evy_cb.isChecked()
-        snapshot = st.snapshot
+        snapshot = self.merged
         self._ngd_styles()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
@@ -768,33 +1025,42 @@ class BrowserFetcherDialog(QDialog):
             kept = {(c["kind"], c["name"]) for c in self.target}
             conns = [c for c in self.target if is_owned(c)]
             conns += [c for c in before if is_owned(c) and (c["kind"], c["name"]) not in kept]
-            store.write_applied(snapshot, st.origin, evy, conns)
+            origin = "shared" if "shared" in st.origins.values() else "local"
+            store.write_applied(snapshot, origin, evy, conns)
             applied = store.read_applied()
             applied["changes"] = [{k: r[k] for k in changes.COLUMNS} for r in rows]
             store.write_json(store.APPLIED_PATH, applied)
-            if st.origin == "shared":
-                self._mirror_locally(snapshot)
+            self._mirror_locally()
         except Exception as e:
-            self.log(f"<span style='color:#c00'>Applying to the Browser failed: {e}</span>")
+            self._message(f"Applying to the Browser failed: {e}", ERROR)
+            self.log(f"<span style='color:{ERROR}'>Applying to the Browser failed: {e}</span>")
             raise
         finally:
             QApplication.restoreOverrideCursor()
         left = len(self.pending) - len(rows)
+        self._message(f"<b>Applied</b>: {_summary_html(rows)} ({written:,} connections written, "
+                      f"{removed:,} removed)." + (f" {left:,} unticked changes left." if left else ""))
         self.log(f"<b>Applied to the QGIS Browser</b>: {changes.summary(rows)} ({written:,} connections "
                  f"written, {removed:,} removed)" + (f"; {left:,} unticked changes left as they are" if left else "")
                  + f". Backup: {folder}")
-        self._show_status()
-        self._fill_view_combo(select=LAST_APPLIED)
+        self._show_browser()
+        self._fill_view_combo(select=PENDING)
+        return True
 
-    def _mirror_locally(self, snapshot):
-        """Keep a local copy of the shared list, used when the O: drive cannot be reached."""
-        local = self.local_widget.filePath() or store.LOCAL_DEFAULT
-        old = store.read_snapshot(local)
-        if not old or old.get("created", "") < snapshot["created"]:
-            try:
-                store.write_json(store.snapshot_path(local), snapshot)
-            except OSError as e:
-                self.log(f"Could not keep a local copy in {local}: {e}")
+    def _mirror_locally(self):
+        """Keep local copies of the shared catalogues, used when the O: drive cannot be reached."""
+        st = self.status
+        for key, origin in st.origins.items():
+            cache = st.caches.get(key)
+            local = st.local_caches.get(key) or {}
+            if origin != "shared" or not cache or not cache.get("fetched"):
+                continue
+            if (local.get("fetched") or "") < cache["fetched"]:
+                try:
+                    store.write_cache(st.local_folder, {k: v for k, v in cache.items() if k != "legacy"})
+                except OSError as e:
+                    self.log(f"Could not keep a local copy in {st.local_folder}: {e}")
+                    return
 
     def _ask_remove_legacy(self, found):
         examples = "\n".join(f"  {name}" for _, name in found[:5])
@@ -808,6 +1074,7 @@ class BrowserFetcherDialog(QDialog):
             connections.backup("before removing old script connections")
             count = connections.remove_legacy(found)
             self.iface.reloadConnections()
+            self._message(f"Removed {count:,} connections added by the old script.")
             self.log(f"Removed {count:,} connections added by the old script.")
 
     def remove_legacy(self):
@@ -830,9 +1097,9 @@ class BrowserFetcherDialog(QDialog):
         if applied:
             applied.update(connections=[], created=None, changes=None)
             store.write_json(store.APPLIED_PATH, applied)
+        self._message(f"Removed {count:,} connections.")
         self.log(f"Removed {count:,} connections.")
-        if self.status:
-            self._show_status()
+        self._show_browser()
         self._fill_view_combo()
 
     def restore_backup(self):
@@ -862,23 +1129,25 @@ class BrowserFetcherDialog(QDialog):
             self.iface.reloadConnections()
         finally:
             QApplication.restoreOverrideCursor()
-        self.log(f"Restored {count:,} connections from the backup of {store.describe(chosen['made'])}.")
-        self._show_status()
+        text = f"Restored {count:,} connections from the backup of {store.describe(chosen['made'])}."
+        self._message(text)
+        self.log(text)
+        self._show_browser()
         self._fill_view_combo(select=PENDING)
 
     def export_xml(self):
-        st = self.status
         folder = QFileDialog.getExistingDirectory(self, "Export connections as QGIS XML")
         if not folder:
             return
-        conns = connections.build(st.snapshot if st else None, self.evy_cb.isChecked())
+        conns = connections.build(self.merged, self.evy_cb.isChecked())
         paths = connections.export_xml(conns, folder)
         self.log(f"Exported {len(conns):,} connections to {len(paths)} XML files in {folder}")
+        self._message(f"Exported {len(conns):,} connections to {folder}.")
 
     # ------------------------------------------------------------------ editors
     def edit_custom(self):
         if CustomConnectionsDialog(self.evy_cb.isChecked(), self).exec():
-            self.log("Custom connections saved: <b>Apply to QGIS Browser</b> to use them.")
+            self._message("Custom connections saved: their changes are in the list, ready to Apply.")
             self._fill_view_combo(select=PENDING)
 
     def edit_os_keys(self):
@@ -887,251 +1156,155 @@ class BrowserFetcherDialog(QDialog):
         if dlg.changed:
             self._ngd_styles()
             n = len(connections.os_connections())
-            self.log(f"OS Data Hub keys saved ({n} OS Data Hub connections): <b>Apply to QGIS Browser</b> "
-                     "to add or remove them.")
+            self._message(f"OS Data Hub keys saved ({n} OS Data Hub connections): their changes are in "
+                          f"the list, ready to Apply.")
             self._fill_view_combo(select=PENDING)
 
     def edit_sources(self):
         if SourcesDialog(self).exec():
-            self.log("Catalogue sources saved; they are used by the next fetch.")
-            self._update_buttons()
+            self._message("Catalogues saved.")
+            self.data_sig = None
+            self._build_catalogues()
+            self.refresh_status()
 
     # --------------------------------------------------------------------- fetch
-    def _last_slow_fetch(self, snap):
-        """When the slow-fetch-only sources (DEFRA) were last fetched into snap, or None."""
-        full_only = self._full_only_keys()
-        dates = [i["fetched"] for k, i in (snap or {}).get("sources", {}).items()
-                 if k in full_only and i.get("fetched")]
-        return max(dates) if dates else None
+    def fetch_updates(self):
+        """Fetch every out-of-date catalogue (each on its own, in parallel)."""
+        due = [r for r in self.catalogues.values() if self._due(r)]
+        if not due:
+            self._message("Everything is up to date: nothing to fetch. A catalogue's own Fetch "
+                          "button fetches it anyway.")
+            return
+        for row in due:
+            self.fetch_catalogue(row)
 
-    def _fast_fetch_check(self, folder):
-        """Before a fast fetch: None to go ahead, "slow" to run a slow fetch instead, "stop"."""
-        s = store.settings()
-        snap = self._folder_snapshot(folder)
-        reuse = s["reuse_hours"]
-        if reuse and snap and not self._resumable(False):
-            age_h = store.age_minutes(snap["created"]) / 60
-            if age_h < reuse:
-                box = QMessageBox(QMessageBox.Icon.Information, TITLE,
-                                  f"The copy is {self._age_text(age_h)} old ({store.describe(snap['created'])}); "
-                                  f"copies younger than {reuse} h are reused (Settings), so there is "
-                                  f"nothing to fetch.\n\nThe Changes list shows what Apply to QGIS "
-                                  f"Browser would change.", parent=self)
-                anyway = box.addButton("Fetch anyway", QMessageBox.ButtonRole.AcceptRole)
-                box.addButton(QMessageBox.StandardButton.Ok)
-                box.exec()
-                if box.clickedButton() is not anyway:
-                    return "stop"
-        days = s["slow_days"]
-        if days and self._full_only_keys():
-            snoozed = s["slow_snoozed_until"]
-            if snoozed and datetime.now(timezone.utc) < store.parse_time(snoozed):
-                return None
-            last = self._last_slow_fetch(snap)
-            age_d = store.age_minutes(last) / 1440 if last else None
-            if age_d is None or age_d > days:
-                what = (f"The last slow fetch was {int(age_d)} days ago" if age_d is not None
-                        else "No slow fetch has been done yet")
-                box = QMessageBox(QMessageBox.Icon.Question, TITLE,
-                                  f"{what}. A slow fetch uses the complete DEFRA catalogue: it adds "
-                                  f"datasets data.gov.uk lacks (mostly Marine Management Organisation) "
-                                  f"and drops retired ones, but takes an hour or more.\n\n"
-                                  f"Run a slow fetch instead?", parent=self)
-                slow = box.addButton("Slow fetch", QMessageBox.ButtonRole.AcceptRole)
-                fast = box.addButton("Fast fetch only", QMessageBox.ButtonRole.RejectRole)
-                box.addButton(QMessageBox.StandardButton.Cancel)
-                box.exec()
-                if box.clickedButton() is slow:
-                    return "slow"
-                if box.clickedButton() is fast:
-                    until = datetime.now(timezone.utc) + timedelta(days=days)
-                    store.set_setting("slow_snoozed_until", until.isoformat(timespec="seconds"))
-                    return None
-                return "stop"
-        return None
-
-    @staticmethod
-    def _age_text(hours):
-        if hours < 1:
-            return f"{max(1, int(hours * 60))} min"
-        return f"{int(hours)} h"
-
-    def fetch(self, full=False):
+    def fetch_catalogue(self, row):
         st = self.status
-        if st is None:
+        if st is None or row.task is not None:
             return
-        folder = self._fetch_folder(full)
-        if not full:
-            check = self._fast_fetch_check(folder)
-            if check == "stop":
-                return
-            if check == "slow":
-                full = True
-                folder = self._fetch_folder(True)
-        configs = sources.load_config()
-        run = sources.for_fetch(full, configs)
-        if not run:
-            QMessageBox.warning(self, TITLE, "No catalogue sources are switched on for this fetch "
-                                             "(Settings > Catalogue sources).")
+        src = row.src
+        legacy = st.legacy_lock
+        if legacy and not legacy["stale"]:
+            QMessageBox.warning(self, TITLE, f"An older version of the plugin on {legacy.get('host', '?')} "
+                                             f"is fetching into this folder: try again when it has finished.")
             return
-        to_shared = folder == st.shared_folder and st.shared_ok
-        where = "the shared folder, for everyone" if to_shared else "your local folder"
-        if st.fell_back:
-            where += " (the shared folder cannot be reached)"
-        names = ", ".join(s.LABEL for s in run)
-        if full and not self._resumable(True):
-            reply = QMessageBox.question(
-                self, TITLE,
-                f"Slow fetch {names} into a new copy of the connection list in {where}?\n\n"
-                f"This takes an hour or more (the DEFRA catalogue is very slow). You can keep "
-                f"working in QGIS; if it is cancelled or QGIS is closed, the next slow fetch "
-                f"resumes where it stopped.")
-            if reply != QMessageBox.StandardButton.Yes:
-                return
-        run_keys = {s.KEY for s in run}
-        enabled = [c for c in configs if c.get("enabled", True)]
-        keep_slots = {c.get("slot", c["key"]) for c in enabled} - {s.slot for s in run}
-        full_only = {c["key"] for c in enabled if c.get("use") == "full"} - run_keys
+        folder = self._fetch_folder(src.KEY)
         try:
-            lock = store.Lock(folder).acquire()
+            lock = store.Lock(folder, src.KEY).acquire()
         except store.LockBusy as e:
             info = e.info
-            QMessageBox.warning(self, TITLE, f"{info.get('user', 'Someone')} on {info.get('host', '?')} "
-                                             f"is fetching into this copy right now.")
+            self._message(f"{info.get('user', 'Someone')} on {info.get('host', '?')} is fetching "
+                          f"{src.LABEL} right now.", WARN)
             self.refresh_status()
             return
         except OSError as e:
             QMessageBox.warning(self, TITLE, f"Cannot write to {folder}:\n{e}")
             return
-        self.log(f"{'Slow' if full else 'Fast'} fetch into {folder}")
-        self.task = FetchTask(folder, lock, self._fetch_finished, run, full=full,
-                              keep_slots=keep_slots, regions=sources.regions(configs),
-                              full_only=full_only)
-        self.task.message.connect(self.log)
-        self._show_progress(run)
-        for sub in self.task.subtasks:
-            sub.counted.connect(self._counted)
+        where = "the shared folder" if folder == st.shared_folder and st.shared_ok else "your local folder"
+        self.log(f"Fetching {src.LABEL} into {where} ({folder})")
+        row.task = SourceTask(src, folder, lock, self._fetch_finished)
+        row.task.message.connect(self.log)
+        row.task.counted.connect(self._counted)
+        row.bar.setRange(0, 0)  # busy until the record count is known
+        row.bar.setFormat("Starting...")
+        row.bar.setToolTip(f"Fetching into {folder}")
+        _bar_style(row.bar, "busy")
         self._update_buttons()
-        QgsApplication.taskManager().addTask(self.task)
-
-    def _show_progress(self, run):
-        while self.progress_grid.count():
-            w = self.progress_grid.takeAt(0).widget()
-            if w:
-                w.deleteLater()
-        self.bars = {}
-        for i, src in enumerate(run):
-            label = QLabel(src.LABEL)
-            bar = QProgressBar()
-            bar.setRange(0, 0)  # busy until the record count is known
-            bar.setFormat("starting")
-            bar.setTextVisible(True)
-            self.progress_grid.addWidget(label, i, 0)
-            self.progress_grid.addWidget(bar, i, 1)
-            self.bars[src.KEY] = bar
-        self.progress_box.show()
+        QgsApplication.taskManager().addTask(row.task)
 
     def _counted(self, key, done, total):
-        bar = self.bars.get(key)
-        if bar is None or not total:
+        row = self.catalogues.get(key)
+        if row is None or row.task is None or not total:
             return
-        bar.setRange(0, total)
-        bar.setValue(done)
-        bar.setFormat(f"{done:,} / {total:,}" + (" done" if done >= total else ""))
+        row.bar.setRange(0, total)
+        row.bar.setValue(done)
+        row.bar.setFormat(f"Fetching {done:,} / {total:,}")
 
     def _fetch_finished(self, task, ok):
-        self.task = None
-        # Stop every bar still waiting for a record count (busy animation) or part-way.
-        outcome = {sub.source.KEY: ("done" if sub.complete else "failed" if sub.error else "cancelled")
-                   for sub in task.subtasks}
-        for key, bar in self.bars.items():
-            if bar.maximum() == 0:
-                bar.setRange(0, 1)
-                bar.setValue(1 if outcome.get(key) == "done" else 0)
-                bar.setFormat(outcome.get(key, "stopped"))
-            elif bar.value() < bar.maximum():
-                bar.setFormat(f"{bar.value():,} / {bar.maximum():,} {outcome.get(key, 'stopped')}")
+        key, label = task.source.KEY, task.source.LABEL
+        row = self.catalogues.get(key)
+        if row and row.task is task:
+            row.task = None
+        still = [r.src.LABEL for r in self.catalogues.values() if r.task]
         if ok:
-            self.log(f"<b>New copy saved</b> ({changes.summary(task.rows)} since the previous copy). "
-                     f"Check the Changes list, then <b>Apply to QGIS Browser</b>.")
+            self._message(f"<b>{label}</b>: fetched, {changes.summary(task.rows)}. "
+                          + (f"Still fetching {', '.join(still)}." if still
+                             else "Check the list, then Apply."))
         elif task.lost_lock:
-            self.log(f"<span style='color:#c00'>Stopped: {task.error}.</span>")
+            self._message(f"{label}: stopped, {task.error}.", ERROR)
         elif task.error:
-            self.log(f"<span style='color:#c00'>Fetch failed: {task.error.splitlines()[0]}</span>")
+            self._message(f"{label}: the fetch failed ({task.error.splitlines()[0]}). Its datasets "
+                          f"from the last fetch are kept; details in Settings > Log.", ERROR)
             QgsApplication.messageLog().logMessage(task.error, TITLE)
         else:
-            self.log("Cancelled. Pages fetched so far are kept: the next fetch of the same "
-                     "kind carries on from there.")
-        if not ok:
-            self.log_group.setCollapsed(False)
+            self._message(f"{label}: stopped. Pages fetched so far are kept: its next fetch carries "
+                          f"on from there.")
+            self.log(f"{label}: stopped")
         self._update_buttons()
-        self.view_combo.setCurrentIndex(0)
         self.refresh_status()
 
     def copy_to_shared(self):
-        """Publish a newer local slow-fetch copy to the shared folder, after a preview."""
+        """Share newer own fetches of optional catalogues in the shared folder, after a preview."""
         st = self.status
-        if not st or not st.can_copy_to_shared:
+        keys = self._shareable()
+        if not keys:
             return
-        local = st.local_snapshot
+        locks = []
         try:
-            lock = store.Lock(st.shared_folder).acquire()
-        except store.LockBusy as e:
-            QMessageBox.warning(self, TITLE, f"{e.info.get('user', 'Someone')} is fetching into the shared "
-                                             f"copy right now; try again when they have finished.")
-            self.refresh_status()
-            return
-        except OSError as e:
-            QMessageBox.warning(self, TITLE, f"Cannot write to {st.shared_folder}:\n{e}")
-            return
-        try:
-            shared = store.read_snapshot(st.shared_folder) or {}
-            if shared.get("created", "") >= local["created"]:
-                QMessageBox.information(self, TITLE, "The shared copy has been updated in the meantime "
+            for key in keys:
+                try:
+                    locks.append(store.Lock(st.shared_folder, key).acquire())
+                except store.LockBusy as e:
+                    QMessageBox.warning(self, TITLE, f"{e.info.get('user', 'Someone')} is fetching "
+                                                     f"{self.catalogues[key].src.LABEL} into the shared "
+                                                     f"folder right now; try again when they have finished.")
+                    return
+                except OSError as e:
+                    QMessageBox.warning(self, TITLE, f"Cannot write to {st.shared_folder}:\n{e}")
+                    return
+            shared = store.read_caches(st.shared_folder)
+            fetched = lambda c: (c or {}).get("fetched") or ""
+            keys = [k for k in keys if fetched(st.local_caches[k]) > fetched(shared.get(k))]
+            if not keys:
+                QMessageBox.information(self, TITLE, "The shared folder has been updated in the meantime "
                                                      "and is now as new as yours; nothing to copy.")
                 return
-            # Regions the shared copy has but this slow fetch did not cover stay as they are.
-            slot = lambda info, k: info.get("slot", k)
-            local_slots = {slot(v, k) for k, v in local.get("sources", {}).items()}
-            kept = [d for d in shared.get("datasets", []) if d.get("slot", d.get("source")) not in local_slots]
-            snapshot = dict(local, datasets=local["datasets"] + kept,
-                            sources=dict(local["sources"]), copied_by=store.who(), copied=store.now())
-            for k, v in shared.get("sources", {}).items():
-                if slot(v, k) not in local_slots:
-                    snapshot["sources"][k] = v
-            rows = changes.diff(connections.dataset_connections(shared.get("datasets", []),
-                                                                shared.get("sources")),
-                                connections.dataset_connections(snapshot["datasets"], snapshot["sources"]))
-            extra = ""
-            missing = {slot(v, k) for k, v in shared.get("sources", {}).items()} - local_slots
-            if missing:
-                extra = (f"\n\nYour copy does not cover {', '.join(sorted(missing))}: the shared "
-                         f"copy's datasets for it are kept.")
+            srcs = sources.enabled()
+            before = merge(shared, srcs)
+            after = merge(dict(shared, **{k: st.local_caches[k] for k in keys}), srcs)
+            rows = changes.diff(connections.dataset_connections(before["datasets"], before["sources"]),
+                                connections.dataset_connections(after["datasets"], after["sources"]))
+            names = ", ".join(f"{self.catalogues[k].src.LABEL} ({store.describe(st.local_caches[k]['fetched'])})"
+                              for k in keys)
             reply = QMessageBox.question(
-                self, TITLE,
-                f"Copy your slow fetch of {store.describe(local['created'])} to the shared folder, "
-                f"replacing the shared copy of "
-                f"{store.describe(shared['created']) if shared.get('created') else '(none)'}?\n\n"
-                f"Everyone sees these changes the next time they apply: "
-                f"{changes.summary(rows)}.{extra}")
+                self, TITLE, f"Copy your fetch of {names} to the shared folder?\n\nEveryone gets these "
+                             f"changes the next time they apply: {changes.summary(rows)}.")
             if reply != QMessageBox.StandardButton.Yes:
                 return
-            store.publish(st.shared_folder, snapshot, rows)
-            store.append_log(st.shared_folder, f"copied the slow fetch of {local['created']} "
-                                               f"from {st.local_folder}: {changes.summary(rows)}")
-            self.log(f"<b>Copied your slow fetch to the shared folder</b> ({changes.summary(rows)}).")
+            for k in keys:
+                cache = {f: v for f, v in st.local_caches[k].items() if f != "legacy"}
+                label = self.catalogues[k].src.LABEL
+                store.write_cache(st.shared_folder, dict(cache, copied_by=store.who(), copied=store.now()),
+                                  source_changes(shared.get(k), cache, k, label))
+                store.append_log(st.shared_folder, f"copied the fetch of {label} of {cache['fetched']} "
+                                                   f"from {st.local_folder}")
+            self._message(f"<b>Copied to the shared folder</b>: {names}.")
         finally:
-            lock.release()
+            for lock in locks:
+                lock.release()
         self.refresh_status()
 
-    def cancel(self):
-        if self.task is not None:
-            self.task.cancel()
-
     def cleanup(self):
-        if self.task is not None:
-            self.task.cancel()
-            self.task.lock.release()
+        self.timer.stop()
+        for row in self.catalogues.values():
+            if row.task is not None:
+                row.task.cancel()
+                row.task.lock.release()
+
+    # ----------------------------------------------------------------- messages
+    def _message(self, text, colour=None):
+        """The latest outcome, next to the OK / Cancel / Apply buttons."""
+        self.message_label.setText(f"<span style='color:{colour}'>{text}</span>" if colour else text)
 
     def log(self, text):
         self.log_box.append(text)

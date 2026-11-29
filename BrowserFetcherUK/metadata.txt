@@ -3,15 +3,14 @@ name=Browser Fetcher UK
 qgisMinimumVersion=3.30
 qgisMaximumVersion=4.99
 description=Adds UK government map services (DEFRA / Environment Agency, Scotland, Wales, BGS, CEH) to the QGIS Browser as WMS, WFS, WCS, XYZ and vector tile connections, and keeps them up to date.
-version=0.08
+version=0.09
 author=Pavel Diptan
 email=pdiptan@gmail.com
-about=Searches the public data catalogues of England (data.gov.uk, or the complete DEFRA catalogue), Scotland (Spatial Data Scotland) and Wales (Natural Resources Wales), picks out every dataset with a map service, and adds them to the QGIS Browser as connections (about 3,000), together with BGS, UKCEH, OpenStreetMap and Mapzen services.
+about=Searches the public data catalogues of England (data.gov.uk, optionally plus the complete DEFRA catalogue), Scotland (Spatial Data Scotland) and Wales (Natural Resources Wales), picks out every dataset with a map service, and adds them to the QGIS Browser as connections (about 3,000), together with BGS, UKCEH, OpenStreetMap and Mapzen services.
 
-    - Fast fetch takes under a minute; Slow fetch uses the complete DEFRA catalogue (adds Marine Management Organisation datasets missing from data.gov.uk) and takes an hour or more, resuming where it stopped if interrupted. Datasets only a slow fetch finds are kept by later fast fetches.
-    - Fetching only saves a copy of the list; Apply to QGIS Browser writes it to the Browser after you have seen what changes. Only the connections the plugin added are replaced; yours are never touched.
-    - A shared folder (e.g. on a network drive) lets one person fetch and everyone else apply in seconds. An update lock stops two people fetching at once.
-    - Shows what changed (new, removed, updated and retired datasets, with their source) and keeps a history.
+    - Each catalogue is fetched on its own, with its age, progress and Fetch / Stop buttons; Fetch updates (also run when the window opens) fetches every one older than a day. The DEFRA catalogue, which adds Marine Management Organisation datasets missing from data.gov.uk, is optional: fetched only with its own button. A stopped fetch carries on where it stopped.
+    - Fetching never changes your Browser: the changes list (new in green, updated in yellow, removed in red) shows what Apply would do, and you tick what you want. Each catalogue's changes can be applied as soon as it is fetched. Only the connections the plugin added are replaced; yours are never touched.
+    - An optional shared folder (e.g. on a network drive) lets one person fetch and everyone else apply in seconds; a lock per catalogue stops two people fetching it at once.
     - With your own OS Data Hub API keys (Open and / or Premium), adds Ordnance Survey connections (OS Maps API, NGD API Tiles, Vector Tile API, Features API, NGD API Features), Premium ones clearly named. Keys are kept encrypted in the QGIS authentication database.
     - Choose which built-in and custom connections to add (import QGIS connection XML files or pick them from the Browser) and edit the list of catalogues searched; both can be exported and shared.
 tracker=https://github.com/ZedeN1/BrowserFetcherUK/issues

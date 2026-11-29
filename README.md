@@ -3,7 +3,9 @@
 QGIS plugin that fills the QGIS Browser with UK government map services: every dataset with a WMS,
 WMTS, WFS, OGC API Features, WCS, XYZ or vector tile service in the catalogues of
 
-- **England**: data.gov.uk (fast fetch), or the complete DEFRA Data Services Platform catalogue (slow fetch)
+- **England**: data.gov.uk; optionally also the DEFRA Data Services Platform catalogue, which adds
+  about 90 datasets data.gov.uk lacks (Marine Management Organisation, a few Natural England and
+  Rural Payments Agency ones)
 - **Scotland**: Spatial Data Scotland
 - **Wales**: Natural Resources Wales
 
@@ -18,39 +20,68 @@ Open it from the toolbar or **Web > Browser Fetcher UK**.
 
 ## Use
 
-1. **Fast fetch** (under a minute) or **Slow fetch** (an hour or more) saves a new copy of the
-   connection list. Fetching never changes your QGIS Browser.
-2. The **Changes** list compares the copy with what is really in your Browser: new, updated,
-   renamed, retired and removed datasets, with the source of each. Connections left by the old
-   `AddConnectionsToQGIS.py` script are included (untidy old names show as Renamed, datasets no longer
-   in the catalogues as Removed).
-3. Tick the changes you want (tick box in the header corner, or Select None / New / Updated / Removed /
-   Default) and click **Apply to QGIS Browser**. No downloading: it reads the copy in the shared or
-   local folder. Your ticks are remembered: an unticked change stays unticked (shown in grey italics)
+The window has two steps, top to bottom.
+
+1. **Fetch the catalogues.** Each of the four catalogues has its own row: a bar showing how long ago
+   it was fetched (amber: out of date, red: its last fetch failed), its own **Fetch** and **Stop**
+   buttons, and a progress bar while it is being fetched. **Fetch updates** (highlighted when
+   something is out of date) fetches every catalogue older than 24 hours, and runs by itself each
+   time you open the window (Settings; not when the shared folder cannot be reached).
+
+   | Catalogue | Takes | Fetched by |
+   |---|---|---|
+   | England (data.gov.uk), Scotland, Wales | under a minute each | Fetch updates, once 24 hours old |
+   | England (DEFRA catalogue), optional | about 3-4 minutes | its own **Fetch** button only |
+
+   The DEFRA catalogue is optional (**Settings > Catalogues**): few people need what it adds, so
+   Fetch updates leaves it alone; once you fetch it, its datasets are in the list like any other's.
+   The age is in **Settings** ("never" leaves every catalogue to its own Fetch button). After a failed
+   fetch, Fetch updates leaves that catalogue alone for 6 hours. A stopped fetch keeps every page
+   fetched so far, and the next fetch of that catalogue carries on from there (on any computer that
+   can see the folder). Fetching never changes your QGIS Browser, and you can keep working meanwhile.
+   Each catalogue's changes join the list as soon as it finishes, so you can apply some while others
+   are still fetching; each bar shows how many ticked changes its catalogue has to apply.
+   The DEFRA bar reads e.g. "483 datasets, 93 only here": the rest are also in data.gov.uk and
+   are taken from there.
+2. **Tick the changes to apply.** The list compares the fetched catalogues with what is really in your
+   Browser: new (green), updated, renamed, retired or reinstated (yellow) and removed (red) datasets,
+   with the catalogue of each. Connections left by the old `AddConnectionsToQGIS.py` script are
+   included (untidy old names show as Renamed, datasets no longer in the catalogues as Removed).
+   Use the tick box in the header corner or the **Tick** menu (Default ticks, Untick all, Tick all new /
+   updated / removed). Your ticks are remembered: an unticked change stays unticked (grey italics)
    until you tick it again. Default ticks everything except old-script-style connections whose URLs
    come from no catalogue the plugin knows, as those are probably your own.
-4. Every Apply first saves a backup of all your Browser connections; **Settings > Restore backup**
-   puts them back (last 10 kept). Connections with other names are never touched.
 
-| Fetch | England from | Notes |
-|---|---|---|
-| Fast fetch | data.gov.uk | Lacks some DEFRA datasets (mostly Marine Management Organisation) and lists some retired services. Datasets found only by the last slow fetch are kept, so they never show as removed. |
-| Slow fetch | the complete DEFRA catalogue | Each page of 200 datasets takes over a minute. Progress is saved after every page, so it resumes where it stopped. |
+Then **Apply** (make the ticked changes and keep the window open: only the unticked changes stay
+listed), **OK** (apply and close) or **Cancel** (close without applying; fetches carry on). Nothing is
+downloaded when applying. Every Apply first saves a backup of all your Browser connections;
+**Settings > Restore backup** puts them back (last 10 kept). Connections with other names are never
+touched.
 
-- Fast fetch reuses a copy younger than 24 hours instead of fetching again, and suggests a slow fetch
-  once the last one is more than 30 days old (both adjustable in Settings; 0 switches them off).
-- Earlier fetches and applies are kept in the history and can be saved as CSV.
+- With DEFRA fetched, England is data.gov.uk plus the DEFRA catalogue's datasets that data.gov.uk
+  lacks: a dataset is taken from the first catalogue in the list that has it (same name or any same
+  link).
+  data.gov.uk also lists some retired services.
+- **Show** switches the list to your last Apply or to what each earlier fetch changed in its
+  catalogue; any list can be saved as CSV.
+- **Settings** opens to the right: EVY staff, shared and local folders, the out-of-date ages, custom connections, OS Data
+  Hub keys, catalogues, XML export, backups, removal and the log.
 
 ### Shared folder (teams)
 
-**EVY staff** (next to the status) is ticked by default; untick it if you are not Edenvale Young
-staff, and the choice is remembered. Or point **Settings > Shared folder** at any network folder. One
-person fetches, and everyone else only needs **Apply to QGIS Browser**. An update lock stops two people fetching into the same folder at once; a run
-that stopped without finishing (QGIS closed, laptop asleep) can be resumed by anyone after 15 minutes.
-When the shared folder cannot be reached, the plugin uses the local folder. Back on the network, the
-newer of the two copies is used. A newer local copy from a complete slow fetch can be shared with
-**Copy slow fetch to shared folder** (after a preview of what changes for everyone); a slow fetch
-interrupted off the network resumes in the local folder. Nothing is copied automatically.
+**Shared folder** (in Settings, ticked for EVY staff) fetches into, and applies from, a folder
+shared with your team instead of your local folder. **EVY staff** is ticked by default and sets
+Shared folder to match when you tick or untick it; untick it if you are not Edenvale Young staff (or
+click *Not EVY staff?* in the warning when the O: drive cannot be reached). Both choices are
+remembered, and either team can tick Shared folder and point it at any network folder. Catalogues are fetched into the
+shared folder, so one person fetching is enough and everyone else only needs **Apply**. A lock per
+catalogue stops two people fetching the same one at once; a fetch that stopped without finishing
+(QGIS closed, laptop asleep) can be carried on by anyone after 15 minutes. When the shared folder
+cannot be reached, the plugin uses the local folder (Apply keeps a local copy of the shared
+catalogues for this). Back on the network, the newer fetch of each catalogue is used. Your own newer
+fetch of an optional catalogue (DEFRA) can be shared with **Copy to shared folder** (after a preview of what
+changes for everyone); a fetch interrupted off the network carries on in the local folder. Nothing
+is copied automatically.
 
 EVY staff mode also adds Ordnance Survey connections and the LIDAR WCS (`WCS EVY: LIDAR MapCache`)
 through the EVY Niagara proxy, which only work on the EVY VPN.
@@ -80,15 +111,15 @@ projects saved with these layers open for colleagues who have entered their own 
 - **Settings > Custom connections**: one list of the built-in and your own connections, each with a tick
   box to choose which are used. Add your own (import QGIS connection XML files, or pick connections
   already in your Browser) and export any of them to share.
-- **Settings > Catalogue sources**: the catalogues searched (CKAN, DEFRA or GeoNetwork 4 APIs), their
-  URLs, connection name prefixes and whether the fast or slow fetch uses them. Import / export as JSON.
+- **Settings > Catalogues**: the catalogues searched (CKAN, DEFRA or GeoNetwork 4 APIs), their URLs,
+  connection name prefixes, their order and which are optional. Import / export as JSON.
 - **Export XML** saves every connection as QGIS XML files.
 
 ## Files
 
 | Where | What |
 |---|---|
-| Data folder (shared or local) | `snapshot.json` (current list), `history/` (earlier lists and change CSVs), `work/` (unfinished fetch), `update.lock`, `update.log` |
+| Data folder (shared or local) | `cache/` (one file per catalogue), `history/` (change CSV of each fetch), `work/` (unfinished fetches), `locks/`, `update.log`; `snapshot.json` from versions before 0.09 is still read |
 | QGIS profile `BrowserFetcherUK/` | `applied.json` (last Apply), `owned.json` (connections the plugin added), `choices.json` (your ticks), `backups/` (last 10), `custom_connections.json`, `sources.json` |
 
 ## Issues

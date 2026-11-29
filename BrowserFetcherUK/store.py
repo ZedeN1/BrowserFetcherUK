@@ -1,12 +1,13 @@
-"""Data folders, snapshots, history and the update lock.
+"""Data folders, catalogue caches, history and the fetch locks.
 
 Data folder layout (the shared NAS folder for EVY staff, else the local folder):
-    snapshot.json                      current connection list
-    history/YYMMDD_HHMM_snapshot.json  earlier snapshots (last KEEP_HISTORY kept)
-    history/YYMMDD_HHMM_changes.csv    what each update changed
-    work/<source>.json                 pages of an unfinished update (resume)
-    update.lock                        who is updating right now
-    update.log                         log of every update run
+    cache/<source>.json                        datasets of one catalogue's last fetch
+    history/YYMMDD_HHMMZ_<source>_changes.csv  what each fetch changed (last KEEP_HISTORY kept)
+    work/<source>.json                         pages of an unfinished fetch (resume)
+    locks/<source>.lock                        who is fetching that catalogue right now
+    update.log                                 log of every fetch
+Before v0.09 one snapshot.json held every catalogue (guarded by update.lock): it is
+still read, for catalogues without a newer cache file, but no longer written.
 
 The QGIS profile folder holds what this user has applied (applied.json) and
 which connections the plugin owns (owned.json).
@@ -34,7 +35,7 @@ SHARED_DEFAULT = (r"O:\0000_ElectronicLibrary\Computing\Software\GIS\QGIS\plugin
 LOCAL_DEFAULT = PROFILE_DIR
 
 SETTINGS = "BrowserFetcherUK/"
-KEEP_HISTORY = 12
+KEEP_HISTORY = 24
 # Unfinished update pages older than this are thrown away: the catalogue has moved on.
 WORK_MAX_AGE_DAYS = 7
 # A lock whose holder has not written a heartbeat for this long is treated as abandoned.
@@ -43,10 +44,11 @@ HEARTBEAT_SECONDS = 60
 
 
 # ------------------------------------------------------------------ settings
-# Fast fetch reuses a copy younger than this many hours instead of fetching (0: always fetch).
-REUSE_HOURS_DEFAULT = 24
-# Fast fetch suggests a slow fetch once the last one is older than this many days (0: never).
-SLOW_DAYS_DEFAULT = 30
+# Fetch updates refetches a catalogue (not an optional one) once its last fetch is older than
+# this (0: never, only with the catalogue's own Fetch button).
+FAST_HOURS_DEFAULT = 24
+# After a failed fetch, Fetch updates leaves that catalogue alone for this long.
+RETRY_HOURS = 6
 
 
 def settings():
@@ -54,11 +56,14 @@ def settings():
     s = QgsSettings()
     return {
         "evy": s.value(SETTINGS + "evy_mode", True, type=bool),
+        # Before v0.09 EVY staff always meant using the shared folder: that stays the default.
+        "use_shared": s.value(SETTINGS + "use_shared", s.value(SETTINGS + "evy_mode", True, type=bool),
+                              type=bool),
         "shared": s.value(SETTINGS + "shared_folder", "") or SHARED_DEFAULT,
         "local": s.value(SETTINGS + "local_folder", "") or LOCAL_DEFAULT,
-        "reuse_hours": s.value(SETTINGS + "reuse_hours", REUSE_HOURS_DEFAULT, type=int),
-        "slow_days": s.value(SETTINGS + "slow_days", SLOW_DAYS_DEFAULT, type=int),
-        "slow_snoozed_until": s.value(SETTINGS + "slow_snoozed_until", "") or "",
+        # New keys in v0.09 (0 meant "always fetch" for the old reuse_hours, now "never").
+        "fast_hours": s.value(SETTINGS + "refetch_fast_hours", FAST_HOURS_DEFAULT, type=int),
+        "auto_fetch": s.value(SETTINGS + "auto_fetch", True, type=bool),
     }
 
 
@@ -66,9 +71,11 @@ def set_setting(key, value):
     QgsSettings().setValue(SETTINGS + key, value)
 
 
-def save_settings(evy, shared, local):
+def save_settings(evy, shared, local, use_shared=None):
+    """use_shared None: as evy (the default)."""
     s = QgsSettings()
     s.setValue(SETTINGS + "evy_mode", bool(evy))
+    s.setValue(SETTINGS + "use_shared", bool(evy if use_shared is None else use_shared))
     s.setValue(SETTINGS + "shared_folder", "" if os.path.normpath(shared) == SHARED_DEFAULT else shared)
     s.setValue(SETTINGS + "local_folder", "" if os.path.normpath(local) == LOCAL_DEFAULT else local)
 
@@ -156,21 +163,68 @@ def history_label(path):
     return f"{when:%Y-%m-%d %H:%M}"
 
 
-def publish(folder, snapshot, change_rows):
-    """Make snapshot current: the old one goes to history with the CSV of what changed."""
-    hist = history_dir(folder)
-    os.makedirs(hist, exist_ok=True)
-    stamp = history_stamp(snapshot["created"])
-    old = snapshot_path(folder)
-    if os.path.exists(old):
-        prev = read_json(old) or {}
-        prev_stamp = (history_stamp(prev["created"])
-                      if prev.get("created") else stamp + "_old")
-        os.replace(old, os.path.join(hist, f"{prev_stamp}_snapshot.json"))
-    write_json(old, snapshot)
-    from . import changes
-    changes.write_csv(os.path.join(hist, f"{stamp}_changes.csv"), change_rows, snapshot["created"])
-    prune_history(folder)
+def history_source(path):
+    """Catalogue key of a history CSV, or None for one from before v0.09 (every catalogue)."""
+    m = re.match(r"\d{6}_\d{4}Z?_(.+)_changes\.csv$", os.path.basename(path))
+    return m.group(1) if m else None
+
+
+# ------------------------------------------------------------------- caches
+# cache/<key>.json: {"key", "label", "fetched", "fetched_by", "plugin_version", "records",
+# "complete", "datasets": [{"name", "services"}], "tried", "error"}. "fetched" is None until a
+# fetch has completed; "tried" / "error" record the last failed attempt.
+def cache_dir(folder):
+    return os.path.join(folder, "cache")
+
+
+def cache_path(folder, key):
+    return os.path.join(cache_dir(folder), f"{key}.json")
+
+
+def legacy_caches(folder):
+    """The catalogues of a pre-v0.09 snapshot.json, as caches (read only)."""
+    snap = read_snapshot(folder)
+    if not snap:
+        return {}
+    out = {}
+    for key, info in (snap.get("sources") or {}).items():
+        sets = [{"name": d["name"], "services": d["services"]}
+                for d in snap.get("datasets", []) if d.get("source") == key]
+        if not info.get("fetched"):
+            continue
+        out[key] = {"key": key, "label": info.get("label", key), "fetched": info["fetched"],
+                    "fetched_by": snap.get("created_by"), "records": info.get("records"),
+                    "complete": info.get("complete", True), "datasets": sets,
+                    "error": info.get("error"), "legacy": True}
+    return out
+
+
+def read_caches(folder):
+    """{key: cache} of a data folder: its cache files, or the catalogues of a pre-v0.09
+    snapshot.json where those are newer (fetched by a colleague on an older version)."""
+    out = legacy_caches(folder)
+    for path in glob.glob(os.path.join(cache_dir(folder), "*.json")):
+        cache = read_json(path)
+        if not isinstance(cache, dict) or not cache.get("key"):
+            continue
+        old = out.get(cache["key"])
+        if old is None or (cache.get("fetched") or "") >= (old.get("fetched") or ""):
+            out[cache["key"]] = cache
+        elif cache.get("tried"):
+            out[cache["key"]] = dict(old, tried=cache["tried"], error=cache.get("error"))
+    return out
+
+
+def write_cache(folder, cache, change_rows=None):
+    """Save a catalogue's cache; with change_rows (after a completed fetch) also a history CSV."""
+    write_json(cache_path(folder, cache["key"]), cache)
+    if change_rows is not None and cache.get("fetched"):
+        from . import changes
+        hist = history_dir(folder)
+        os.makedirs(hist, exist_ok=True)
+        name = f"{history_stamp(cache['fetched'])}_{cache['key']}_changes.csv"
+        changes.write_csv(os.path.join(hist, name), change_rows, cache["fetched"])
+        prune_history(folder)
 
 
 def prune_history(folder):
@@ -226,6 +280,12 @@ def work_keys(folder):
                   for p in glob.glob(os.path.join(work_dir(folder), "*.json")))
 
 
+def work_progress(work):
+    """(records fetched, total or None) of a work file."""
+    done = max((int(o) + p["count"] for o, p in work.get("pages", {}).items()), default=0)
+    return done, work.get("total")
+
+
 def clear_work(folder, keys):
     for key in keys:
         try:
@@ -245,13 +305,28 @@ class LockBusy(Exception):
         self.info = info
 
 
-def lock_path(folder):
-    return os.path.join(folder, "update.lock")
+def lock_path(folder, key=None):
+    """locks/<key>.lock for one catalogue; key None: the whole-folder update.lock of versions
+    before v0.09 (still respected, never taken)."""
+    if key is None:
+        return os.path.join(folder, "update.lock")
+    return os.path.join(folder, "locks", f"{key}.lock")
 
 
-def read_lock(folder):
+def read_locks(folder):
+    """{key: lock info} of the catalogues being fetched into folder (stale ones included)."""
+    out = {}
+    for path in glob.glob(os.path.join(folder, "locks", "*.lock")):
+        key = os.path.splitext(os.path.basename(path))[0]
+        info = read_lock(folder, key)
+        if info:
+            out[key] = info
+    return out
+
+
+def read_lock(folder, key=None):
     """The lock's content plus "stale": True when its holder stopped writing heartbeats."""
-    path = lock_path(folder)
+    path = lock_path(folder, key)
     if not os.path.exists(path):
         return None
     info = read_json(path)
@@ -267,7 +342,8 @@ def read_lock(folder):
 
 
 class Lock:
-    """update.lock in a data folder. Only one holder at a time, on any machine.
+    """locks/<key>.lock of one catalogue in a data folder. Only one holder at a time, on any
+    machine, so two people never fetch the same catalogue into one folder at once.
 
     Created with O_CREAT | O_EXCL (atomic on local disks, SMB and NFS). The
     holder rewrites the heartbeat every HEARTBEAT_SECONDS from a thread; a
@@ -275,17 +351,18 @@ class Lock:
     it away first so only one of several takers wins.
     """
 
-    def __init__(self, folder):
+    def __init__(self, folder, key=None):
         self.folder = folder
-        self.path = lock_path(folder)
+        self.key = key
+        self.path = lock_path(folder, key)
         self.token = uuid.uuid4().hex
         self.info = None
         self._stop = threading.Event()
         self._thread = None
 
     def acquire(self):
-        os.makedirs(self.folder, exist_ok=True)
-        current = read_lock(self.folder)
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        current = read_lock(self.folder, self.key)
         if current is not None:
             if not current["stale"]:
                 raise LockBusy(current)
@@ -313,7 +390,7 @@ class Lock:
         try:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            raise LockBusy(read_lock(self.folder) or {"user": "?"})
+            raise LockBusy(read_lock(self.folder, self.key) or {"user": "?"})
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(self.info, f)
         self._thread = threading.Thread(target=self._beat, daemon=True)
@@ -325,7 +402,7 @@ class Lock:
         return bool(info) and info.get("token") == self.token
 
     def holder(self):
-        return read_lock(self.folder)
+        return read_lock(self.folder, self.key)
 
     def _beat(self):
         while not self._stop.wait(HEARTBEAT_SECONDS):
